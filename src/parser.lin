@@ -1,0 +1,693 @@
+//! Strict RFC 9112 HTTP/1.1 request-line & header parser with request-smuggling defense (Gate 1).
+
+import bytes
+
+/// Framing mode determined by strict RFC 9112 header validation.
+pub enum BodyFraming {
+	None
+	ContentLength(I64)
+	Chunked
+}
+
+/// Outcome of `ParseRequestHead`.
+pub enum ParseHeadResult {
+	/// More bytes are required before `\r\n\r\n` completes (cursor must remain unchanged).
+	Incomplete
+	/// Full request-line and headers parsed and validated.
+	Complete(I64, BodyFraming, Bool)
+}
+
+/// Returns `true` if `b` is a valid RFC 9110 HTTP token byte (`tchar`).
+@NoGC
+pub fun IsTokenChar(b: U8) -> Bool {
+	if (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') {
+		return true
+	}
+	b == b'!' || b == b'#' || b == b'$' || b == b'%' || b == b'&' || b == b'\'' || b == b'*' ||
+		b == b'+' || b == b'-' || b == b'.' || b == b'^' || b == b'_' || b == b'`' || b == b'|' ||
+		b == b'~'
+}
+
+/// Returns `true` if `b` is a valid RFC 9110 field-value byte (VCHAR, obs-text, SP, or HTAB).
+@NoGC
+fun IsValidFieldValueByte(b: U8) -> Bool {
+	b == b'\t' || (b >= 0x20u8 && b <= 0x7Eu8) || b >= 0x80u8
+}
+
+/// Returns `true` if `b` is an ASCII hex digit (`0-9`, `a-f`, `A-F`).
+@NoGC
+fun IsAsciiHex(b: U8) -> Bool {
+	(b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f') || (b >= b'A' && b <= b'F')
+}
+
+/// Strictly validates the next `\r\n`-terminated line starting at `pos` in `data`.
+///
+/// Returns `.Ok(.Some(lineEnd))` where `lineEnd` is the index of `\r` (and `data[lineEnd+1] == '\n'`),
+/// `.Ok(.None)` if more bytes are needed, or `.Err(Smuggling)` on any bare `\r` or bare `\n`!
+fun FindStrictCrLf(data: Slice[U8], pos: I64, maxScanEnd: I64) -> ?I64 ! HttpError {
+	let limit = if data.Len() < maxScanEnd {
+		data.Len()
+	} else {
+		maxScanEnd
+	}
+	var i = pos
+	for i < limit {
+		let c = data[i]
+		if c == b'\r' {
+			if i + 1 >= data.Len() {
+				// Need at least one more byte to verify `\n` follows `\r`.
+				return .Ok(.None)
+			}
+			if data[i + 1] != b'\n' {
+				return .Err(HttpError.Smuggling("bare CR in HTTP message"))
+			}
+			return .Ok(.Some(i))
+		}
+		if c == b'\n' {
+			return .Err(HttpError.Smuggling("bare LF in HTTP message"))
+		}
+		if c == 0u8 {
+			return .Err(HttpError.Smuggling("NUL byte in HTTP message"))
+		}
+		i += 1
+	}
+	.Ok(.None)
+}
+
+/// Trims optional leading and trailing RFC 9110 OWS (`SP` / `HTAB`) from `data[start..end]`.
+fun TrimOwsRange(data: Slice[U8], start: I64, end: I64) -> struct(I64, I64) {
+	var s = start
+	var e = end
+	for s < e && (data[s] == b' ' || data[s] == b'\t') {
+		s += 1
+	}
+	for e > s && (data[e - 1] == b' ' || data[e - 1] == b'\t') {
+		e -= 1
+	}
+	.(s, e)
+}
+
+/// Strictly parses a non-negative ASCII decimal `Content-Length` integer (digits `0..9` only).
+fun ParseStrictContentLength(val: Slice[U8]) -> I64 ! HttpError {
+	if val.Len() == 0 {
+		return .Err(HttpError.Smuggling("empty Content-Length header"))
+	}
+	var acc: I64 = 0
+	var i: I64 = 0
+	for i < val.Len() {
+		let b = val[i]
+		if b < b'0' || b > b'9' {
+			return .Err(HttpError.Smuggling("invalid character in Content-Length"))
+		}
+		let digit = (b - b'0') as I64
+		if acc > (9_223_372_036_854_775_807 - digit) / 10 {
+			return .Err(HttpError.Smuggling("Content-Length integer overflow"))
+		}
+		acc = acc * 10 + digit
+		i += 1
+	}
+	.Ok(acc)
+}
+
+/// Validates RFC 9110/3986 `Host` header syntax (`host` or `host:port`, rejecting `@`, `/`, whitespace, bad port).
+pub fun ValidateHostHeader(host: Slice[U8]) -> Unit ! HttpError {
+	if host.Len() == 0 {
+		return .Err(HttpError.BadRequest("empty Host header"))
+	}
+	var i: I64 = 0
+	let n = host.Len()
+	if host[0] == b'[' {
+		// IPv6 literal: [hex:...] optionally followed by :port
+		var closeIdx: I64 = -1
+		i = 1
+		for i < n {
+			let c = host[i]
+			if c == b']' {
+				closeIdx = i
+				break
+			}
+			if !IsAsciiHex(c) && c != b':' && c != b'.' {
+				return .Err(HttpError.BadRequest("invalid IPv6 literal in Host header"))
+			}
+			i += 1
+		}
+		if closeIdx <= 1 {
+			return .Err(HttpError.BadRequest("malformed IPv6 Host header"))
+		}
+		let after = closeIdx + 1
+		if after == n {
+			return .Ok(.())
+		}
+		if host[after] != b':' {
+			return .Err(HttpError.BadRequest("invalid suffix after IPv6 Host"))
+		}
+		return ValidatePortDigits(host[after + 1..n])
+	}
+
+	var colonIdx: I64 = -1
+	for i < n {
+		let c = host[i]
+		if c == b':' {
+			if colonIdx >= 0 {
+				return .Err(HttpError.BadRequest("multiple colons in Host header"))
+			}
+			colonIdx = i
+			i += 1
+			continue
+		}
+		let ok = (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9') ||
+			c == b'-' || c == b'.' || c == b'_' || c == b'~'
+		if !ok {
+			return .Err(HttpError.BadRequest("invalid character in Host header"))
+		}
+		i += 1
+	}
+	if colonIdx == 0 {
+		return .Err(HttpError.BadRequest("empty host before port in Host header"))
+	}
+	if colonIdx > 0 {
+		return ValidatePortDigits(host[colonIdx + 1..n])
+	}
+	.Ok(.())
+}
+
+fun ValidatePortDigits(port: Slice[U8]) -> Unit ! HttpError {
+	if port.Len() == 0 || port.Len() > 5 {
+		return .Err(HttpError.BadRequest("invalid port in Host header"))
+	}
+	var v: I64 = 0
+	var i: I64 = 0
+	for i < port.Len() {
+		let c = port[i]
+		if c < b'0' || c > b'9' {
+			return .Err(HttpError.BadRequest("non-digit port in Host header"))
+		}
+		v = v * 10 + (c - b'0') as I64
+		i += 1
+	}
+	if v <= 0 || v > 65_535 {
+		return .Err(HttpError.BadRequest("port out of range in Host header"))
+	}
+	.Ok(.())
+}
+
+/// Validates RFC 9112 request-target bytes and splits into `(path, rawQuery, absoluteHostOpt)`.
+fun ParseAndValidateTarget(method: HttpMethod, target: Slice[U8]) -> struct(String, String, ?String) ! HttpError {
+	let n = target.Len()
+	if n == 0 {
+		return .Err(HttpError.BadRequest("empty request-target"))
+	}
+	// Reject control chars, whitespace, `#` fragment, and malformed `%XX` escapes.
+	var i: I64 = 0
+	for i < n {
+		let c = target[i]
+		if c <= 0x20u8 || c >= 0x7Fu8 || c == b'#' {
+			return .Err(HttpError.BadRequest("invalid byte in request-target"))
+		}
+		if c == b'%' {
+			if i + 2 >= n || !IsAsciiHex(target[i + 1]) || !IsAsciiHex(target[i + 2]) {
+				return .Err(HttpError.BadRequest("malformed percent-encoding in request-target"))
+			}
+			i += 3
+			continue
+		}
+		i += 1
+	}
+
+	// Origin-form: `/...`
+	if target[0] == b'/' {
+		let qIdx = FindByteInSlice(target, b'?')
+		if qIdx >= 0 {
+			let path = String.FromBytes(target[0..qIdx])
+			let query = String.FromBytes(target[qIdx + 1..n])
+			return .Ok(.(path, query, .None))
+		}
+		return .Ok(.(String.FromBytes(target), "", .None))
+	}
+
+	// Asterisk-form: `*` (only valid for OPTIONS per RFC 9112 §3.2.4)
+	if n == 1 && target[0] == b'*' {
+		match method {
+			.Options => return .Ok(.("*", "", .None))
+			_ => return .Err(HttpError.BadRequest("asterisk-form target only valid for OPTIONS"))
+		}
+	}
+
+	// Authority-form (only valid for CONNECT per RFC 9112 §3.2.3)
+	match method {
+		.Connect => {
+			try ValidateHostHeader(target)
+			return .Ok(.(String.FromBytes(target), "", .Some(String.FromBytes(target))))
+		}
+		_ => {}
+	}
+
+	// Absolute-form: `http://host[:port][/path[?query]]` or `https://...`
+	var schemeEnd: I64 = -1
+	if n >= 7 && SlicePrefixFold(target, b"http://") {
+		schemeEnd = 7
+	} else if n >= 8 && SlicePrefixFold(target, b"https://") {
+		schemeEnd = 8
+	}
+	if schemeEnd < 0 {
+		return .Err(HttpError.BadRequest("invalid request-target form"))
+	}
+	let rest = target[schemeEnd..n]
+	let slashIdx = FindByteInSlice(rest, b'/')
+	let qIdx0 = FindByteInSlice(rest, b'?')
+	let hostEnd = if slashIdx >= 0 && (qIdx0 < 0 || slashIdx < qIdx0) {
+		slashIdx
+	} else if qIdx0 >= 0 {
+		qIdx0
+	} else {
+		rest.Len()
+	}
+	let absHost = rest[0..hostEnd]
+	try ValidateHostHeader(absHost)
+	let absHostStr = String.FromBytes(absHost)
+	if hostEnd == rest.Len() {
+		return .Ok(.("/", "", .Some(absHostStr)))
+	}
+	let tail = rest[hostEnd..rest.Len()]
+	if tail[0] == b'?' {
+		return .Ok(.("/", String.FromBytes(tail[1..tail.Len()]), .Some(absHostStr)))
+	}
+	let qIdx = FindByteInSlice(tail, b'?')
+	if qIdx >= 0 {
+		return .Ok(.(String.FromBytes(tail[0..qIdx]), String.FromBytes(tail[qIdx + 1..tail.Len()]), .Some(absHostStr)))
+	}
+	.Ok(.(String.FromBytes(tail), "", .Some(absHostStr)))
+}
+
+fun FindByteInSlice(data: Slice[U8], target: U8) -> I64 {
+	var i: I64 = 0
+	for i < data.Len() {
+		if data[i] == target {
+			return i
+		}
+		i += 1
+	}
+	-1
+}
+
+fun SlicePrefixFold(data: Slice[U8], prefixLower: Slice[U8]) -> Bool {
+	if data.Len() < prefixLower.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < prefixLower.Len() {
+		var c = data[i]
+		if c >= b'A' && c <= b'Z' {
+			c = c + 32u8
+		}
+		if c != prefixLower[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+fun SliceEqFoldLower(data: Slice[U8], lower: Slice[U8]) -> Bool {
+	if data.Len() != lower.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < lower.Len() {
+		var c = data[i]
+		if c >= b'A' && c <= b'Z' {
+			c = c + 32u8
+		}
+		if c != lower[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+/// Parses `a=1&b=2` query pairs into `ctx`.
+fun ParseQueryIntoCtx(rawQuery: String, var ctx: RequestCtx) {
+	let q = rawQuery.Bytes()
+	let n = q.Len()
+	if n == 0 {
+		return
+	}
+	var start: I64 = 0
+	var i: I64 = 0
+	for i <= n {
+		if i == n || q[i] == b'&' {
+			if i > start {
+				let seg = q[start..i]
+				let eq = FindByteInSlice(seg, b'=')
+				if eq >= 0 {
+					ctx.AddQueryParam(String.FromBytes(seg[0..eq]), String.FromBytes(seg[eq + 1..seg.Len()]))
+				} else {
+					ctx.AddQueryParam(String.FromBytes(seg), "")
+				}
+			}
+			start = i + 1
+		}
+		i += 1
+	}
+}
+
+/// Parses RFC 6265 `Cookie: a=1; b=2` header value into `ctx`.
+fun ParseCookiesIntoCtx(raw: Slice[U8], var ctx: RequestCtx) {
+	let n = raw.Len()
+	var start: I64 = 0
+	var i: I64 = 0
+	for i <= n {
+		if i == n || raw[i] == b';' {
+			let .(ts, te) = TrimOwsRange(raw, start, i)
+			if te > ts {
+				let pair = raw[ts..te]
+				let eq = FindByteInSlice(pair, b'=')
+				if eq > 0 {
+					let .(ks, ke) = TrimOwsRange(pair, 0, eq)
+					let .(vs, ve) = TrimOwsRange(pair, eq + 1, pair.Len())
+					if ke > ks {
+						ctx.AddCookie(String.FromBytes(pair[ks..ke]), String.FromBytes(pair[vs..ve]))
+					}
+				}
+			}
+			start = i + 1
+		}
+		i += 1
+	}
+}
+
+/// Validates and parses an HTTP/1.x request-line and headers from `data` into `ctx`.
+///
+/// Enforces ALL Gate 1 RFC 9112 anti-smuggling rules and configurable `HttpLimits`:
+/// - Rejects bare CR/LF, NUL, control bytes, obs-fold, and whitespace before colon (`400`)
+/// - Rejects conflicting `Content-Length` + `Transfer-Encoding` (`400`)
+/// - Rejects ALL duplicate `Content-Length` headers and comma-separated values (`400`)
+/// - Rejects invalid/obfuscated/HTTP-1.0 `Transfer-Encoding` (`400` / `501`)
+/// - Enforces single valid `Host` header on HTTP/1.1 (`400`)
+/// - Enforces `maxUriBytes` (`414`), `maxHeaderLineBytes`/`maxHeaderCount`/`maxHeaderBytes` (`431`),
+///   and `maxBodyBytes` (`413`) including pre-delimiter slowloris caps!
+pub fun ParseRequestHead(data: Slice[U8], limits: HttpLimits, var ctx: RequestCtx) -> ParseHeadResult ! HttpError {
+	let totalLen = data.Len()
+	if totalLen == 0 {
+		return .Ok(.Incomplete)
+	}
+
+	// Reject leading bare CR/LF or empty line / leading whitespace strictly (anti-smuggling).
+	if data[0] == b'\r' || data[0] == b'\n' || data[0] == b' ' || data[0] == b'\t' {
+		return .Err(HttpError.Smuggling("leading whitespace or CRLF before request-line"))
+	}
+
+	// 1. Parse Request-Line: `METHOD SP request-target SP HTTP-version CRLF`
+	let maxReqLineLen = limits.maxMethodBytes + limits.maxUriBytes + 16
+	let scanReqEnd = if maxReqLineLen + 2 < limits.maxHeaderBytes {
+		maxReqLineLen + 2
+	} else {
+		limits.maxHeaderBytes
+	}
+	let reqLineEnd = match try FindStrictCrLf(data, 0, scanReqEnd + 2) {
+		.Some(end) => end
+		.None => {
+			if totalLen > maxReqLineLen {
+				// Distinguish URI-too-long from general header-too-large cleanly.
+				let firstSp = FindByteInSlice(
+					data[0..if totalLen < limits.maxMethodBytes + 2 {
+						totalLen
+					} else {
+						limits.maxMethodBytes + 2
+					}],
+					b' ',
+				)
+				if firstSp > 0 {
+					return .Err(HttpError.UriTooLong("request-line exceeds maxUriBytes"))
+				}
+				return .Err(HttpError.HeadersTooLarge("request-line exceeds limit"))
+			}
+			if totalLen > limits.maxHeaderBytes {
+				return .Err(HttpError.HeadersTooLarge("request head exceeds maxHeaderBytes"))
+			}
+			return .Ok(.Incomplete)
+		}
+	}
+
+	let reqLine = data[0..reqLineEnd]
+	let sp1 = FindByteInSlice(reqLine, b' ')
+	if sp1 <= 0 {
+		return .Err(HttpError.BadRequest("malformed request-line: missing method separator"))
+	}
+	let methodSlice = reqLine[0..sp1]
+	if methodSlice.Len() > limits.maxMethodBytes {
+		return .Err(HttpError.BadRequest("HTTP method exceeds maxMethodBytes"))
+	}
+	var mi: I64 = 0
+	for mi < methodSlice.Len() {
+		if !IsTokenChar(methodSlice[mi]) {
+			return .Err(HttpError.BadRequest("invalid token character in HTTP method"))
+		}
+		mi += 1
+	}
+
+	let afterSp1 = sp1 + 1
+	if afterSp1 >= reqLine.Len() || reqLine[afterSp1] == b' ' {
+		return .Err(HttpError.Smuggling("extra space after HTTP method"))
+	}
+	let sp2Rel = FindByteInSlice(reqLine[afterSp1..reqLine.Len()], b' ')
+	if sp2Rel <= 0 {
+		return .Err(HttpError.BadRequest("malformed request-line: missing HTTP version"))
+	}
+	let sp2 = afterSp1 + sp2Rel
+	let targetSlice = reqLine[afterSp1..sp2]
+	if targetSlice.Len() > limits.maxUriBytes {
+		return .Err(HttpError.UriTooLong("request-target exceeds maxUriBytes"))
+	}
+
+	let verSlice = reqLine[sp2 + 1..reqLine.Len()]
+	if verSlice.Len() != 8 {
+		// Detect explicit unsupported versions like HTTP/2.0 or malformed versions.
+		if verSlice.Len() >= 5 && verSlice[0] == b'H' && verSlice[1] == b'T' &&
+				verSlice[2] == b'T' && verSlice[3] == b'P' && verSlice[4] == b'/' {
+			return .Err(HttpError.BadRequest("malformed HTTP version"))
+		}
+		return .Err(HttpError.BadRequest("invalid HTTP version length"))
+	}
+	if verSlice[0] != b'H' || verSlice[1] != b'T' || verSlice[2] != b'T' ||
+			verSlice[3] != b'P' || verSlice[4] != b'/' || verSlice[6] != b'.' {
+		return .Err(HttpError.BadRequest("malformed HTTP version"))
+	}
+	let maj = verSlice[5]
+	let min = verSlice[7]
+	if maj < b'0' || maj > b'9' || min < b'0' || min > b'9' {
+		return .Err(HttpError.BadRequest("non-digit HTTP version"))
+	}
+	let version: HttpVersion = if maj == b'1' && min == b'1' {
+		.Http11
+	} else if maj == b'1' && min == b'0' {
+		.Http10
+	} else {
+		return .Err(HttpError.VersionNotSupported("unsupported HTTP version: " + String.FromBytes(verSlice)))
+	}
+
+	let method = HttpMethod.FromBytes(methodSlice)
+	let .(path, rawQuery, absHostOpt) = try ParseAndValidateTarget(method, targetSlice)
+	let rawTarget = String.FromBytes(targetSlice)
+	ctx.SetRequestLine(method, rawTarget, path, rawQuery, version)
+	if rawQuery.Len() > 0 {
+		ParseQueryIntoCtx(rawQuery, var ctx)
+	}
+
+	// 2. Parse Header Fields until empty `\r\n` line
+	var pos = reqLineEnd + 2
+	var headerCount: I64 = 0
+	var hasContentLength = false
+	var contentLength: I64 = -1
+	var hasTransferEncoding = false
+	var teChunked = false
+	var hostCount: I64 = 0
+	var hostValue = ""
+	var connClose = false
+	var connKeepAlive = false
+	var hasUpgrade = false
+
+	for true {
+		if pos > limits.maxHeaderBytes {
+			return .Err(HttpError.HeadersTooLarge("total request headers exceed maxHeaderBytes"))
+		}
+		let maxLineScanEnd = pos + limits.maxHeaderLineBytes + 2
+		let scanEnd = if maxLineScanEnd < limits.maxHeaderBytes + 2 {
+			maxLineScanEnd
+		} else {
+			limits.maxHeaderBytes + 2
+		}
+		let lineEnd = match try FindStrictCrLf(data, pos, scanEnd) {
+			.Some(e) => e
+			.None => {
+				if totalLen - pos > limits.maxHeaderLineBytes {
+					return .Err(HttpError.HeadersTooLarge("single header line exceeds maxHeaderLineBytes"))
+				}
+				if totalLen > limits.maxHeaderBytes {
+					return .Err(HttpError.HeadersTooLarge("total request headers exceed maxHeaderBytes"))
+				}
+				return .Ok(.Incomplete)
+			}
+		}
+
+		let lineLen = lineEnd - pos
+		if lineLen > limits.maxHeaderLineBytes {
+			return .Err(HttpError.HeadersTooLarge("single header line exceeds maxHeaderLineBytes"))
+		}
+		let nextPos = lineEnd + 2
+		if nextPos > limits.maxHeaderBytes {
+			return .Err(HttpError.HeadersTooLarge("total request headers exceed maxHeaderBytes"))
+		}
+
+		// Empty line terminates header section.
+		if lineLen == 0 {
+			pos = nextPos
+			break
+		}
+
+		let line = data[pos..lineEnd]
+		// Reject obs-fold (RFC 9112 §5.2).
+		if line[0] == b' ' || line[0] == b'\t' {
+			return .Err(HttpError.Smuggling("obs-fold header continuation rejected"))
+		}
+
+		headerCount += 1
+		if headerCount > limits.maxHeaderCount {
+			return .Err(HttpError.HeadersTooLarge("header count exceeds maxHeaderCount"))
+		}
+
+		let colon = FindByteInSlice(line, b':')
+		if colon <= 0 {
+			return .Err(HttpError.BadRequest("header line missing colon or empty name"))
+		}
+		// Reject ANY whitespace before colon (RFC 9112 §5.1 smuggling vector).
+		let nameSlice = line[0..colon]
+		var ni: I64 = 0
+		for ni < nameSlice.Len() {
+			if !IsTokenChar(nameSlice[ni]) {
+				return .Err(HttpError.Smuggling("invalid character or whitespace in header name"))
+			}
+			ni += 1
+		}
+
+		let .(vs, ve) = TrimOwsRange(line, colon + 1, line.Len())
+		var vi = vs
+		for vi < ve {
+			if !IsValidFieldValueByte(line[vi]) {
+				return .Err(HttpError.Smuggling("invalid control byte in header value"))
+			}
+			vi += 1
+		}
+		let valSlice = line[vs..ve]
+
+		// Strict RFC 9112 framing & routing header checks:
+		if SliceEqFoldLower(nameSlice, b"content-length") {
+			if hasTransferEncoding {
+				return .Err(HttpError.Smuggling("conflicting Content-Length and Transfer-Encoding"))
+			}
+			if hasContentLength {
+				return .Err(HttpError.Smuggling("duplicate Content-Length header"))
+			}
+			let cl = try ParseStrictContentLength(valSlice)
+			if cl > limits.maxBodyBytes {
+				return .Err(HttpError.PayloadTooLarge("Content-Length " + cl.ToString() + " exceeds maxBodyBytes " + limits.maxBodyBytes.ToString()))
+			}
+			hasContentLength = true
+			contentLength = cl
+		} else if SliceEqFoldLower(nameSlice, b"transfer-encoding") {
+			if version.Eq(.Http10) {
+				return .Err(HttpError.Smuggling("Transfer-Encoding forbidden in HTTP/1.0"))
+			}
+			if hasContentLength {
+				return .Err(HttpError.Smuggling("conflicting Transfer-Encoding and Content-Length"))
+			}
+			if hasTransferEncoding {
+				return .Err(HttpError.Smuggling("duplicate Transfer-Encoding header"))
+			}
+			hasTransferEncoding = true
+			// Only single exact `chunked` token is permitted (rejects obfuscated/stacked/non-chunked TE).
+			if valSlice.Len() == 0 {
+				return .Err(HttpError.Smuggling("empty Transfer-Encoding header"))
+			}
+			if !SliceEqFoldLower(valSlice, b"chunked") {
+				// Reject stacked chunked, gzip-only, xchunked, etc.
+				if FindByteInSlice(valSlice, b',') >= 0 {
+					return .Err(HttpError.Smuggling("stacked or multiple Transfer-Encoding codings rejected"))
+				}
+				return .Err(HttpError.NotImplemented("unsupported Transfer-Encoding coding"))
+			}
+			teChunked = true
+		} else if SliceEqFoldLower(nameSlice, b"host") {
+			hostCount += 1
+			if hostCount > 1 {
+				return .Err(HttpError.Smuggling("duplicate Host header"))
+			}
+			try ValidateHostHeader(valSlice)
+			hostValue = String.FromBytes(valSlice)
+		} else if SliceEqFoldLower(nameSlice, b"connection") {
+			// Scan comma-separated connection option tokens.
+			var cStart: I64 = 0
+			var ci: I64 = 0
+			for ci <= valSlice.Len() {
+				if ci == valSlice.Len() || valSlice[ci] == b',' {
+					let .(ts, te) = TrimOwsRange(valSlice, cStart, ci)
+					if te > ts {
+						let tok = valSlice[ts..te]
+						if SliceEqFoldLower(tok, b"close") {
+							connClose = true
+						} else if SliceEqFoldLower(tok, b"keep-alive") {
+							connKeepAlive = true
+						}
+					}
+					cStart = ci + 1
+				}
+				ci += 1
+			}
+		} else if SliceEqFoldLower(nameSlice, b"upgrade") {
+			if valSlice.Len() > 0 {
+				hasUpgrade = true
+			}
+		} else if SliceEqFoldLower(nameSlice, b"cookie") {
+			ParseCookiesIntoCtx(valSlice, var ctx)
+		}
+
+		ctx.AddRequestHeader(String.FromBytes(nameSlice), String.FromBytes(valSlice))
+		pos = nextPos
+	}
+
+	// RFC 9112 §3.2: HTTP/1.1 MUST contain exactly one Host header.
+	if version.Eq(.Http11) && hostCount != 1 {
+		return .Err(HttpError.BadRequest("HTTP/1.1 request missing Host header"))
+	}
+	match absHostOpt {
+		.Some(absHost) => {
+			if hostCount == 1 && !bytes.AsciiEqualFold(absHost, hostValue) {
+				return .Err(HttpError.Smuggling("Host header disagrees with absolute-form URI host"))
+			}
+			if hostCount == 0 {
+				hostValue = absHost
+			}
+		}
+		.None => {}
+	}
+
+	let keepAlive = if connClose {
+		false
+	} else if version.Eq(.Http11) {
+		true
+	} else {
+		connKeepAlive
+	}
+
+	let framing: BodyFraming = if teChunked {
+		.Chunked
+	} else if hasContentLength && contentLength > 0 {
+		.ContentLength(contentLength)
+	} else {
+		.None
+	}
+
+	ctx.SetFraming(hostValue, contentLength, teChunked, keepAlive, hasUpgrade)
+	.Ok(.Complete(pos, framing, keepAlive))
+}

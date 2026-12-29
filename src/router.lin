@@ -1,0 +1,581 @@
+//! Zero-alloc compressed Radix Tree HTTP router (static / `:param` / `*wildcard` / method dispatch).
+
+/// Handler closure invoked for matched HTTP requests.
+pub type HttpHandlerFn = (var RequestCtx) -> Unit
+
+/// Middleware wrapper around an `HttpHandlerFn`.
+pub type HttpMiddleware = (HttpHandlerFn) -> HttpHandlerFn
+
+/// Result of looking up `(method, path)` in a `RadixRouter`.
+pub enum RouteMatch {
+	Matched(HttpHandlerFn)
+	/// Path matched one or more other HTTP methods; payload is the RFC 9110 `Allow` header value.
+	MethodNotAllowed(String)
+	NotFound
+}
+
+enum NodeKind {
+	Static
+	Param
+	Wildcard
+}
+
+struct RadixNode {
+	kind: NodeKind
+	prefix: String
+	paramName: String
+	handler: ?HttpHandlerFn
+	staticChildren: List[I64]
+	paramChild: I64
+	wildcardChild: I64
+}
+
+struct MethodTree {
+	methodName: String
+	nodes: List[RadixNode]
+}
+
+def MethodTree {
+	fun New(methodName: String) -> MethodTree {
+		let nodes = List[RadixNode].WithCapacity(8)
+		nodes.Push(RadixNode{
+			kind: .Static
+			prefix: ""
+			paramName: ""
+			handler: .None
+			staticChildren: List[I64].New()
+			paramChild: -1
+			wildcardChild: -1
+		})
+		MethodTree{ methodName: methodName; nodes: nodes }
+	}
+
+	fun AddRoute(var self, pattern: String, handler: HttpHandlerFn) -> Unit ! HttpError {
+		let pat = pattern.Bytes()
+		if pat.Len() == 0 || pat[0] != b'/' {
+			return .Err(HttpError.InvalidConfig("route pattern must start with '/': " + pattern))
+		}
+		var cur: I64 = 0
+		var pos: I64 = 0
+		let n = pat.Len()
+
+		for pos < n {
+			// Skip leading '/' into next segment, handling root "/" specially.
+			if pat[pos] == b'/' {
+				pos += 1
+				if pos == n {
+					break
+				}
+			}
+			// Find end of this segment.
+			var segEnd = pos
+			for segEnd < n && pat[segEnd] != b'/' {
+				segEnd += 1
+			}
+			let seg = pat[pos..segEnd]
+			if seg.Len() == 0 {
+				return .Err(HttpError.InvalidConfig("empty path segment in route pattern: " + pattern))
+			}
+
+			if seg[0] == b'*' {
+				if segEnd != n {
+					return .Err(HttpError.InvalidConfig("wildcard '*name' must be the final segment: " + pattern))
+				}
+				let wName = if seg.Len() > 1 {
+					String.FromBytes(seg[1..seg.Len()])
+				} else {
+					"wildcard"
+				}
+				let existingWc = self.nodes[cur].wildcardChild
+				if existingWc >= 0 {
+					var wcNode = self.nodes[existingWc]
+					if wcNode.paramName != wName {
+						return .Err(HttpError.InvalidConfig("conflicting wildcard name in pattern: " + pattern))
+					}
+					wcNode.handler = .Some(handler)
+					self.nodes.Set(existingWc, wcNode)
+					return .Ok(.())
+				}
+				let wcIdx = self.nodes.Len()
+				self.nodes.Push(RadixNode{
+					kind: .Wildcard
+					prefix: ""
+					paramName: wName
+					handler: .Some(handler)
+					staticChildren: List[I64].New()
+					paramChild: -1
+					wildcardChild: -1
+				})
+				var parent = self.nodes[cur]
+				parent.wildcardChild = wcIdx
+				self.nodes.Set(cur, parent)
+				return .Ok(.())
+			}
+
+			if seg[0] == b':' {
+				if seg.Len() <= 1 {
+					return .Err(HttpError.InvalidConfig("empty ':param' name in route pattern: " + pattern))
+				}
+				let pName = String.FromBytes(seg[1..seg.Len()])
+				let existingP = self.nodes[cur].paramChild
+				if existingP >= 0 {
+					let pNode = self.nodes[existingP]
+					if pNode.paramName != pName {
+						return .Err(HttpError.InvalidConfig("conflicting parameter name :" + pName + " vs :" + pNode.paramName))
+					}
+					cur = existingP
+				} else {
+					let pIdx = self.nodes.Len()
+					self.nodes.Push(RadixNode{
+						kind: .Param
+						prefix: ""
+						paramName: pName
+						handler: .None
+						staticChildren: List[I64].New()
+						paramChild: -1
+						wildcardChild: -1
+					})
+					var parent = self.nodes[cur]
+					parent.paramChild = pIdx
+					self.nodes.Set(cur, parent)
+					cur = pIdx
+				}
+				pos = segEnd
+				continue
+			}
+
+			// Static segment: insert into compressed radix static children.
+			cur = self.InsertStaticSegment(cur, seg)
+			pos = segEnd
+		}
+
+		var leaf = self.nodes[cur]
+		leaf.handler = .Some(handler)
+		self.nodes.Set(cur, leaf)
+		.Ok(.())
+	}
+
+	fun InsertStaticSegment(var self, parentIdx: I64, seg: Slice[U8]) -> I64 {
+		var cur = parentIdx
+		var remOff: I64 = 0
+		let segLen = seg.Len()
+
+		for remOff < segLen {
+			let firstByte = seg[remOff]
+			let children = self.nodes[cur].staticChildren
+			var matchedChild: I64 = -1
+			var ci: I64 = 0
+			for ci < children.Len() {
+				let childIdx = children[ci]
+				let cp = self.nodes[childIdx].prefix.Bytes()
+				if cp.Len() > 0 && cp[0] == firstByte {
+					matchedChild = childIdx
+					break
+				}
+				ci += 1
+			}
+
+			if matchedChild < 0 {
+				let newIdx = self.nodes.Len()
+				self.nodes.Push(RadixNode{
+					kind: .Static
+					prefix: String.FromBytes(seg[remOff..segLen])
+					paramName: ""
+					handler: .None
+					staticChildren: List[I64].New()
+					paramChild: -1
+					wildcardChild: -1
+				})
+				self.nodes[cur].staticChildren.Push(newIdx)
+				return newIdx
+			}
+
+			let childPrefix = self.nodes[matchedChild].prefix.Bytes()
+			let remLen = segLen - remOff
+			let minLen = if childPrefix.Len() < remLen {
+				childPrefix.Len()
+			} else {
+				remLen
+			}
+			var common: I64 = 0
+			for common < minLen && childPrefix[common] == seg[remOff + common] {
+				common += 1
+			}
+
+			if common == childPrefix.Len() {
+				// Exact match or childPrefix is a prefix of remaining segment.
+				cur = matchedChild
+				remOff += common
+				continue
+			}
+
+			// Split `matchedChild` at `common`:
+			// `matchedChild` keeps `childPrefix[0..common]`, new `splitIdx` gets suffix `childPrefix[common..]`.
+			let oldNode = self.nodes[matchedChild]
+			let splitIdx = self.nodes.Len()
+			self.nodes.Push(RadixNode{
+				kind: .Static
+				prefix: String.FromBytes(childPrefix[common..childPrefix.Len()])
+				paramName: ""
+				handler: oldNode.handler
+				staticChildren: oldNode.staticChildren
+				paramChild: oldNode.paramChild
+				wildcardChild: oldNode.wildcardChild
+			})
+
+			let newChildren = List[I64].WithCapacity(2)
+			newChildren.Push(splitIdx)
+			self.nodes.Set(matchedChild, RadixNode{
+				kind: .Static
+				prefix: String.FromBytes(childPrefix[0..common])
+				paramName: ""
+				handler: .None
+				staticChildren: newChildren
+				paramChild: -1
+				wildcardChild: -1
+			})
+
+			remOff += common
+			if remOff == segLen {
+				return matchedChild
+			}
+			let branchIdx = self.nodes.Len()
+			self.nodes.Push(RadixNode{
+				kind: .Static
+				prefix: String.FromBytes(seg[remOff..segLen])
+				paramName: ""
+				handler: .None
+				staticChildren: List[I64].New()
+				paramChild: -1
+				wildcardChild: -1
+			})
+			self.nodes[matchedChild].staticChildren.Push(branchIdx)
+			return branchIdx
+		}
+		cur
+	}
+
+	/// Looks up `pathBytes` inside this method's compressed radix tree.
+	///
+	/// Allocates ZERO heap bytes for static routes; writes `:param`/`*wildcard` matches
+	/// directly into `paramsOut` when `recordParams` is `true`.
+	fun MatchPath(self, pathBytes: Slice[U8], paramsOut: List[KeyValue], recordParams: Bool) -> ?HttpHandlerFn {
+		let n = pathBytes.Len()
+		if n == 0 || pathBytes[0] != b'/' {
+			return .None
+		}
+		self.MatchFrom(0, pathBytes, 0, paramsOut, recordParams)
+	}
+
+	fun MatchFrom(
+		self,
+		nodeIdx: I64,
+		pathBytes: Slice[U8],
+		posIn: I64,
+		paramsOut: List[KeyValue],
+		recordParams: Bool,
+	) -> ?HttpHandlerFn {
+		let n = pathBytes.Len()
+		var pos = posIn
+		if pos < n && pathBytes[pos] == b'/' {
+			pos += 1
+		}
+		if pos == n {
+			return self.nodes[nodeIdx].handler
+		}
+
+		// Determine current segment bounds [pos..segEnd).
+		var segEnd = pos
+		for segEnd < n && pathBytes[segEnd] != b'/' {
+			segEnd += 1
+		}
+		let segLen = segEnd - pos
+
+		// 1. Priority 1: Static compressed radix match within this segment.
+		let staticRes = self.MatchStaticSegment(nodeIdx, pathBytes, pos, segEnd)
+		if staticRes >= 0 {
+			match self.MatchFrom(staticRes, pathBytes, segEnd, paramsOut, recordParams) {
+				.Some(h) => return .Some(h)
+				.None => {}
+			}
+		}
+
+		// 2. Priority 2: `:param` named segment match.
+		let pChild = self.nodes[nodeIdx].paramChild
+		if pChild >= 0 && segLen > 0 {
+			let savedLen = paramsOut.Len()
+			if recordParams {
+				paramsOut.Push(KeyValue{
+					key: self.nodes[pChild].paramName
+					value: String.FromBytes(pathBytes[pos..segEnd])
+				})
+			}
+			match self.MatchFrom(pChild, pathBytes, segEnd, paramsOut, recordParams) {
+				.Some(h) => return .Some(h)
+				.None => {
+					if recordParams {
+						for paramsOut.Len() > savedLen {
+							_ = paramsOut.Pop()
+						}
+					}
+				}
+			}
+		}
+
+		// 3. Priority 3: `*wildcard` catch-all match for remaining path.
+		let wChild = self.nodes[nodeIdx].wildcardChild
+		if wChild >= 0 {
+			match self.nodes[wChild].handler {
+				.Some(h) => {
+					if recordParams {
+						paramsOut.Push(KeyValue{
+							key: self.nodes[wChild].paramName
+							value: String.FromBytes(pathBytes[pos..n])
+						})
+					}
+					return .Some(h)
+				}
+				.None => {}
+			}
+		}
+
+		.None
+	}
+
+	/// Matches `pathBytes[pos..segEnd)` through static compressed prefix nodes without allocating.
+	fun MatchStaticSegment(self, parentIdx: I64, pathBytes: Slice[U8], pos: I64, segEnd: I64) -> I64 {
+		var cur = parentIdx
+		var off = pos
+		for off < segEnd {
+			let first = pathBytes[off]
+			let children = self.nodes[cur].staticChildren
+			var nextIdx: I64 = -1
+			var ci: I64 = 0
+			for ci < children.Len() {
+				let cIdx = children[ci]
+				let pref = self.nodes[cIdx].prefix.Bytes()
+				let plen = pref.Len()
+				if plen > 0 && pref[0] == first && off + plen <= segEnd {
+					var eq = true
+					var k: I64 = 1
+					for k < plen {
+						if pref[k] != pathBytes[off + k] {
+							eq = false
+							break
+						}
+						k += 1
+					}
+					if eq {
+						nextIdx = cIdx
+						off += plen
+						break
+					}
+				}
+				ci += 1
+			}
+			if nextIdx < 0 {
+				return -1
+			}
+			cur = nextIdx
+		}
+		cur
+	}
+}
+
+/// Zero-alloc per-method compressed Radix Tree router supporting static, `:param`, and `*wildcard` routes.
+pub struct RadixRouter {
+	// Fast direct slots: 0=GET, 1=POST, 2=PUT, 3=DELETE, 4=PATCH, 5=HEAD, 6=OPTIONS
+	fastTrees: List[MethodTree]
+	customTrees: List[MethodTree]
+	notFoundHandler: ?HttpHandlerFn
+	methodNotAllowedHandler: ?HttpHandlerFn
+}
+
+def RadixRouter {
+	/// Creates an empty `RadixRouter`.
+	pub fun New() -> RadixRouter {
+		let fast = List[MethodTree].WithCapacity(7)
+		fast.Push(MethodTree.New("GET"))
+		fast.Push(MethodTree.New("POST"))
+		fast.Push(MethodTree.New("PUT"))
+		fast.Push(MethodTree.New("DELETE"))
+		fast.Push(MethodTree.New("PATCH"))
+		fast.Push(MethodTree.New("HEAD"))
+		fast.Push(MethodTree.New("OPTIONS"))
+		RadixRouter{
+			fastTrees: fast
+			customTrees: List[MethodTree].New()
+			notFoundHandler: .None
+			methodNotAllowedHandler: .None
+		}
+	}
+
+	/// Registers a route for `method` and `pattern` (e.g. `"/users/:id"`, `"/static/*file"`).
+	pub fun Add(var self, method: HttpMethod, pattern: String, handler: HttpHandlerFn) -> Unit ! HttpError {
+		let idx = method.FastIndex()
+		if idx >= 0 {
+			var tree = self.fastTrees[idx]
+			try tree.AddRoute(pattern, handler)
+			self.fastTrees.Set(idx, tree)
+			return .Ok(.())
+		}
+		let mName = method.AsStr()
+		var i: I64 = 0
+		for i < self.customTrees.Len() {
+			if self.customTrees[i].methodName == mName {
+				var tree = self.customTrees[i]
+				try tree.AddRoute(pattern, handler)
+				self.customTrees.Set(i, tree)
+				return .Ok(.())
+			}
+			i += 1
+		}
+		var tree = MethodTree.New(mName)
+		try tree.AddRoute(pattern, handler)
+		self.customTrees.Push(tree)
+		.Ok(.())
+	}
+
+	/// Registers a `GET` route.
+	pub fun Get(var self, pattern: String, handler: HttpHandlerFn) -> Unit ! HttpError {
+		self.Add(.Get, pattern, handler)
+	}
+
+	/// Registers a `POST` route.
+	pub fun Post(var self, pattern: String, handler: HttpHandlerFn) -> Unit ! HttpError {
+		self.Add(.Post, pattern, handler)
+	}
+
+	/// Registers a `PUT` route.
+	pub fun Put(var self, pattern: String, handler: HttpHandlerFn) -> Unit ! HttpError {
+		self.Add(.Put, pattern, handler)
+	}
+
+	/// Registers a `DELETE` route.
+	pub fun Delete(var self, pattern: String, handler: HttpHandlerFn) -> Unit ! HttpError {
+		self.Add(.Delete, pattern, handler)
+	}
+
+	/// Registers a `PATCH` route.
+	pub fun Patch(var self, pattern: String, handler: HttpHandlerFn) -> Unit ! HttpError {
+		self.Add(.Patch, pattern, handler)
+	}
+
+	/// Registers a `HEAD` route.
+	pub fun Head(var self, pattern: String, handler: HttpHandlerFn) -> Unit ! HttpError {
+		self.Add(.Head, pattern, handler)
+	}
+
+	/// Registers an `OPTIONS` route.
+	pub fun Options(var self, pattern: String, handler: HttpHandlerFn) -> Unit ! HttpError {
+		self.Add(.Options, pattern, handler)
+	}
+
+	/// Registers `handler` for all 7 standard HTTP methods (`GET`/`POST`/`PUT`/`DELETE`/`PATCH`/`HEAD`/`OPTIONS`).
+	pub fun Any(var self, pattern: String, handler: HttpHandlerFn) -> Unit ! HttpError {
+		try self.Get(pattern, handler)
+		try self.Post(pattern, handler)
+		try self.Put(pattern, handler)
+		try self.Delete(pattern, handler)
+		try self.Patch(pattern, handler)
+		try self.Head(pattern, handler)
+		try self.Options(pattern, handler)
+		.Ok(.())
+	}
+
+	/// Sets a custom `404 Not Found` handler.
+	pub fun SetNotFound(var self, handler: HttpHandlerFn) {
+		self.notFoundHandler = .Some(handler)
+	}
+
+	/// Sets a custom `405 Method Not Allowed` handler.
+	pub fun SetMethodNotAllowed(var self, handler: HttpHandlerFn) {
+		self.methodNotAllowedHandler = .Some(handler)
+	}
+
+	/// Looks up `(method, path)` and writes matched `:param`/`*wildcard` entries into `paramsOut`.
+	///
+	/// Static routes perform zero heap allocations (`0 B/op`, `0 allocs/op`).
+	pub fun Lookup(self, method: HttpMethod, path: String, paramsOut: List[KeyValue]) -> RouteMatch {
+		let pathBytes = path.Bytes()
+		let idx = method.FastIndex()
+		if idx >= 0 {
+			match self.fastTrees[idx].MatchPath(pathBytes, paramsOut, true) {
+				.Some(h) => return .Matched(h)
+				.None => {}
+			}
+		} else {
+			let mName = method.AsStr()
+			var ci: I64 = 0
+			for ci < self.customTrees.Len() {
+				if self.customTrees[ci].methodName == mName {
+					match self.customTrees[ci].MatchPath(pathBytes, paramsOut, true) {
+						.Some(h) => return .Matched(h)
+						.None => break
+					}
+				}
+				ci += 1
+			}
+		}
+
+		// Check if another HTTP method matches this path to return 405 + Allow.
+		var allow = ""
+		var i: I64 = 0
+		for i < self.fastTrees.Len() {
+			if i != idx {
+				match self.fastTrees[i].MatchPath(pathBytes, paramsOut, false) {
+					.Some(_) => {
+						if allow.Len() > 0 {
+							allow = allow + ", " + self.fastTrees[i].methodName
+						} else {
+							allow = self.fastTrees[i].methodName
+						}
+					}
+					.None => {}
+				}
+			}
+			i += 1
+		}
+		var j: I64 = 0
+		for j < self.customTrees.Len() {
+			match self.customTrees[j].MatchPath(pathBytes, paramsOut, false) {
+				.Some(_) => {
+					if allow.Len() > 0 {
+						allow = allow + ", " + self.customTrees[j].methodName
+					} else {
+						allow = self.customTrees[j].methodName
+					}
+				}
+				.None => {}
+			}
+			j += 1
+		}
+		if allow.Len() > 0 {
+			return .MethodNotAllowed(allow)
+		}
+		.NotFound
+	}
+
+	/// Dispatches `ctx` through this `RadixRouter`, populating path parameters automatically.
+	pub fun Dispatch(self, var ctx: RequestCtx) {
+		match self.Lookup(ctx.Method(), ctx.Path(), ctx.pathParams) {
+			.Matched(h) => h(var ctx)
+			.MethodNotAllowed(allow) => {
+				ctx.SetHeader("Allow", allow)
+				match self.methodNotAllowedHandler {
+					.Some(h) => h(var ctx)
+					.None => ctx.Text(405, "Method Not Allowed")
+				}
+			}
+			.NotFound => match self.notFoundHandler {
+				.Some(h) => h(var ctx)
+				.None => ctx.Text(404, "Not Found")
+			}
+		}
+	}
+
+	/// Wraps this router as an `HttpHandlerFn` closure.
+	pub fun AsHandler(self) -> HttpHandlerFn {
+		(var ctx: RequestCtx) => { self.Dispatch(var ctx) }
+	}
+}

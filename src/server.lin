@@ -1,0 +1,853 @@
+//! High-performance HTTP/1.1 server built directly on `smart-socket`'s `QuickServer`,
+//! `Protocol`, `SwitchableProtocol`, `SharedBytes`, and `Hijack` with community `tls` 0.5.0
+//! and optional `tlcp` 0.1.4 transports.
+
+@file:When(BuildTarget.HAS_NET)
+
+import bytes
+import smart_socket
+import std.net
+import tlcp
+import tls
+
+/// Wire event decoded per step by `SmartHttpServer`'s `smart_socket.Protocol[HttpWireEvent]`.
+pub enum HttpWireEvent {
+	/// A complete HTTP request (or streaming body chunk) has been processed into the connection's outBuf
+	/// or requires dispatch; `bufferedRemaining` is `ReadBuffer.ReadableLen()` immediately after consume.
+	DispatchReady(I64)
+	/// Pending coalesced output exists while the next pipelined request is still incomplete.
+	FlushPending
+	/// Raw frame decoded after `SwitchableProtocol.Switch` transitioned off HTTP/1.1.
+	UpgradedFrame(List[U8])
+}
+
+/// Callback invoked when a handler requests a `SwitchableProtocol` upgrade (e.g. WebSocket).
+///
+/// The callback should write any `101 Switching Protocols` response via `session.WriteFlush` (or let
+/// `ctx` response flush first) and call `sw.Switch(nextProtocol)`. Returning `true` commits the upgrade.
+pub type UpgradeCallback = (smart_socket.Session, var RequestCtx, smart_socket.SwitchableProtocol[HttpWireEvent]) -> Bool
+
+/// Callback invoked when a handler requests raw `Session.Hijack()` connection handoff.
+pub type HijackCallback = (smart_socket.Session, var RequestCtx, smart_socket.HijackedConn) -> Unit
+
+/// Callback invoked for frames decoded after a `SwitchableProtocol` upgrade.
+pub type UpgradedFrameCallback = (smart_socket.Session, List[U8]) -> Unit
+
+enum ConnPhase {
+	ReadingHead
+	ReadingBody
+	DrainingBody
+	Upgraded
+	Closed
+}
+
+struct PerConnState {
+	phase: ConnPhase
+	activeCtx: ?RequestCtx
+	decoder: BodyDecoder
+	requestsHandled: I64
+	outBuf: List[U8]
+	hasPendingOut: Bool
+	streamingMode: Bool
+	earlyResponded: Bool
+	pendingErr: ?HttpError
+	pendingShared: ?smart_socket.SharedBytes
+	shouldClose: Bool
+	upgraded: Bool
+	sw: ?smart_socket.SwitchableProtocol[HttpWireEvent]
+	peerSubject: String
+}
+
+/// Wraps an external binary/framing `smart_socket.Protocol[List[U8]]` into `Protocol[HttpWireEvent]`
+/// for seamless `SwitchableProtocol` upgrades (e.g. WebSocket or custom RPC frames).
+pub fun WrapUpgradedProtocol(inner: smart_socket.Protocol[List[U8]]) -> smart_socket.Protocol[HttpWireEvent] {
+	let dec = inner.decode
+	let enc = inner.encode
+	smart_socket.Protocol[HttpWireEvent]{
+		decode: (var buf) => match try dec(var buf) {
+			.Some(frame) => .Ok(.Some(.UpgradedFrame(frame)))
+			.None => .Ok(.None)
+		}
+		encode: (ev, var out) => match ev {
+			.UpgradedFrame(frame) => enc(frame, var out)
+			_ => .Err(smart_socket.SocketError.New(.Protocol, "upgraded protocol only encodes UpgradedFrame"))
+		}
+	}
+}
+
+struct SharedHttpRuntime {
+	cfg: HttpServerConfig
+	handler: HttpHandlerFn
+	streamHandler: ?StreamBodyHandlerFn
+	staticShared: Map[String, smart_socket.SharedBytes]
+	upgradeCb: ?UpgradeCallback
+	hijackCb: ?HijackCallback
+	upgradedFrameCb: ?UpgradedFrameCallback
+	pool: Mutex[RequestCtxPool]
+	conns: Mutex[Map[I64, ^PerConnState]]
+	peerMeta: Mutex[Map[String, TlsHandshakeMeta]]
+}
+
+struct ServerOps {
+	start: () -> Unit ! HttpError
+	serve: () -> Unit ! HttpError
+	shutdown: () -> Unit
+	port: () -> U16
+	active: () -> I64
+	monitor: () -> smart_socket.MonitorSnapshot
+}
+
+type TransportFactory = (Mutex[Map[String, TlsHandshakeMeta]]) -> (net.TcpStream) -> smart_socket.CustomTransport ! smart_socket.SocketError
+
+/// High-performance Pure-Lin HTTP/1.1 server built directly on `smart-socket`, `tls`, and `tlcp`.
+pub struct SmartHttpServer {
+	cfg: HttpServerConfig
+	handler: HttpHandlerFn
+	streamHandler: ?StreamBodyHandlerFn
+	staticShared: Map[String, smart_socket.SharedBytes]
+	upgradeCb: ?UpgradeCallback
+	hijackCb: ?HijackCallback
+	upgradedFrameCb: ?UpgradedFrameCallback
+	transportFactory: ?TransportFactory
+	hub: ?smart_socket.SessionHub
+	rt: ?^SharedHttpRuntime
+	ops: ?ServerOps
+}
+
+def SmartHttpServer {
+	/// Creates a new `SmartHttpServer` with `cfg` and `handler`.
+	pub fun New(cfg: HttpServerConfig, handler: HttpHandlerFn) -> SmartHttpServer {
+		SmartHttpServer{
+			cfg: cfg
+			handler: handler
+			streamHandler: .None
+			staticShared: Map[String, smart_socket.SharedBytes].New()
+			upgradeCb: .None
+			hijackCb: .None
+			upgradedFrameCb: .None
+			transportFactory: .None
+			hub: .None
+			rt: .None
+			ops: .None
+		}
+	}
+
+	/// Creates a `SmartHttpServer` backed by a zero-alloc `RadixRouter`.
+	pub fun FromRouter(cfg: HttpServerConfig, router: RadixRouter) -> SmartHttpServer {
+		SmartHttpServer.New(cfg, router.AsHandler())
+	}
+
+	/// Enables streaming large-body delivery (Gate 2) without buffering full payloads in `RequestCtx`.
+	pub fun WithStreamBodyHandler(self, streamHandler: StreamBodyHandlerFn) -> SmartHttpServer {
+		var next = self
+		next.streamHandler = .Some(streamHandler)
+		next
+	}
+
+	/// Enables community `tls` 0.5.0 TLS 1.3 (and optional mTLS via `tlsCfg.requireClientAuth`).
+	pub fun WithTls(self, tlsCfg: tls.TlsServerConfig) -> SmartHttpServer {
+		var next = self
+		next.transportFactory = .Some(metaMap => MakeTlsTransportAdapterWithHook(tlsCfg) { remote, meta =>
+			if remote.Len() > 0 {
+				metaMap.With { m => (*m).Set(remote, meta) }
+			}
+		})
+		next
+	}
+
+	/// Enables optional community `tlcp` 0.1.4 GM/T 0024-2014 SM2 dual-certificate HTTPS.
+	pub fun WithTlcp(self, tlcpCfg: tlcp.TlcpServerConfig) -> SmartHttpServer {
+		var next = self
+		next.transportFactory = .Some(metaMap => MakeTlcpTransportAdapterWithHook(tlcpCfg) { remote, meta =>
+			if remote.Len() > 0 {
+				metaMap.With { m => (*m).Set(remote, meta) }
+			}
+		})
+		next
+	}
+
+	/// Installs a custom `smart-socket` `CustomTransport` handshake adapter.
+	pub fun WithCustomTransport(
+		self,
+		adapter: (net.TcpStream) -> smart_socket.CustomTransport ! smart_socket.SocketError,
+	) -> SmartHttpServer {
+		var next = self
+		next.transportFactory = .Some(_metaMap => adapter)
+		next
+	}
+
+	/// Registers a pre-encoded immutable `smart_socket.SharedBytes` response for zero-copy `GET` fast path.
+	pub fun WithStaticSharedResponse(self, path: String, wireResponse: smart_socket.SharedBytes) -> SmartHttpServer {
+		let nextMap = Map[String, smart_socket.SharedBytes].New()
+		for k, v in self.staticShared {
+			nextMap.Set(k, v)
+		}
+		nextMap.Set(path, wireResponse)
+		var next = self
+		next.staticShared = nextMap
+		next
+	}
+
+	/// Installs a `SwitchableProtocol` upgrade hook (e.g. RFC 6455 WebSocket hot upgrade).
+	pub fun WithUpgradeHandler(self, cb: UpgradeCallback) -> SmartHttpServer {
+		var next = self
+		next.upgradeCb = .Some(cb)
+		next
+	}
+
+	/// Installs a raw `Session.Hijack()` callback for direct post-upgrade transport ownership.
+	pub fun WithHijackHandler(self, cb: HijackCallback) -> SmartHttpServer {
+		var next = self
+		next.hijackCb = .Some(cb)
+		next
+	}
+
+	/// Installs a handler invoked for frames decoded after `SwitchableProtocol.Switch`.
+	pub fun WithUpgradedFrameHandler(self, cb: UpgradedFrameCallback) -> SmartHttpServer {
+		var next = self
+		next.upgradedFrameCb = .Some(cb)
+		next
+	}
+
+	/// Attaches a `smart_socket.SessionHub` for zero-copy `SharedBytes` broadcasting on upgraded sessions.
+	pub fun WithHub(self, hub: smart_socket.SessionHub) -> SmartHttpServer {
+		var next = self
+		next.hub = .Some(hub)
+		next
+	}
+
+	/// Binds and listens on `host:port` (pass `port = 0u16` for an ephemeral port).
+	pub fun Listen(var self, host: String, port: U16) -> Unit ! HttpError {
+		try self.cfg.Validate()
+		let rt = box SharedHttpRuntime{
+			cfg: self.cfg
+			handler: self.handler
+			streamHandler: self.streamHandler
+			staticShared: self.staticShared
+			upgradeCb: self.upgradeCb
+			hijackCb: self.hijackCb
+			upgradedFrameCb: self.upgradedFrameCb
+			pool: Mutex[RequestCtxPool].New(RequestCtxPool.New(self.cfg.ctxPoolCap))
+			conns: Mutex[Map[I64, ^PerConnState]].New(Map[I64, ^PerConnState].New())
+			peerMeta: Mutex[Map[String, TlsHandshakeMeta]].New(Map[String, TlsHandshakeMeta].New())
+		}
+
+		let fallbackProto = smart_socket.Protocol[HttpWireEvent]{
+			decode: (var _buf) => .Ok(.None)
+			encode: (_ev, var _out) => .Ok(.())
+		}
+		let processor = BuildHttpProcessor(rt)
+		let sockOpts = smart_socket.ServerOptions{
+			readBufferBytes: self.cfg.readBufferBytes
+			maxReadBufferBytes: self.cfg.maxReadBufferBytes
+			writeQueueCap: self.cfg.writeQueueCap
+			writeBatchMaxBytes: self.cfg.writeBatchMaxBytes
+			maxSessions: self.cfg.maxConnections
+			readIdleMs: self.cfg.readIdleMs
+			writeIdleMs: self.cfg.writeIdleMs
+			idleScanMs: 0
+			backpressure: .Block
+			noDelay: self.cfg.noDelay
+		}
+
+		var q = smart_socket.QuickServer[HttpWireEvent]
+			.New(fallbackProto, processor)
+			.WithOptions(sockOpts)
+			.WithProtocolFactory(sess => BuildConnProtocol(rt, sess))
+
+		match self.hub {
+			.Some(h) => {
+				q = q.WithHub(h)
+			}
+			.None => {}
+		}
+
+		match self.transportFactory {
+			.Some(factory) => {
+				q = q.WithTransportAdapter(factory((*rt).peerMeta))
+			}
+			.None => {}
+		}
+
+		match q.Listen(host, port) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(HttpError.New(.Io, 500, e.ToString()))
+		}
+		let qBox = box q
+		self.rt = .Some(rt)
+		self.ops = .Some(ServerOps{
+			start: () => match (*qBox).Start() {
+				.Ok(_) => .Ok(.())
+				.Err(e) => .Err(HttpError.New(.Io, 500, e.ToString()))
+			}
+			serve: () => match (*qBox).Serve() {
+				.Ok(_) => .Ok(.())
+				.Err(e) => .Err(HttpError.New(.Io, 500, e.ToString()))
+			}
+			shutdown: () => (*qBox).Shutdown()
+			port: () => (*qBox).Port()
+			active: () => (*qBox).ActiveSessions()
+			monitor: () => (*qBox).Monitor()
+		})
+		.Ok(.())
+	}
+
+	/// Returns the `smart-socket` atomic monitor snapshot (`0 B/op`).
+	pub fun Monitor(self) -> smart_socket.MonitorSnapshot {
+		match self.ops {
+			.Some(op) => {
+				let f = op.monitor
+				f()
+			}
+			.None => smart_socket.MonitorSnapshot{
+				activeSessions: 0
+				totalAccepted: 0
+				totalRejected: 0
+				messagesIn: 0
+				messagesOut: 0
+				bytesIn: 0
+				bytesOut: 0
+				droppedWrites: 0
+				decodeErrors: 0
+				totalErrors: 0
+			}
+		}
+	}
+
+	/// Returns a snapshot of `RequestCtxPool` reuse and explicit zeroization metrics.
+	pub fun PoolStats(self) -> PoolStatsSnapshot {
+		match self.rt {
+			.Some(r) => (*r).pool.With(p => (*p).Stats())
+			.None => PoolStatsSnapshot{
+				acquired: 0
+				released: 0
+				reused: 0
+				totalZeroizedBytes: 0
+				pooledLen: 0
+			}
+		}
+	}
+}
+
+def SmartHttpServer: HttpServerAdapter {
+	pub fun Start(var self) -> Unit ! HttpError {
+		match self.ops {
+			.Some(op) => {
+				let f = op.start
+				f()
+			}
+			.None => .Err(HttpError.InvalidConfig("call Listen before Start"))
+		}
+	}
+
+	pub fun Serve(var self) -> Unit ! HttpError {
+		match self.ops {
+			.Some(op) => {
+				let f = op.serve
+				f()
+			}
+			.None => .Err(HttpError.InvalidConfig("call Listen before Serve"))
+		}
+	}
+
+	pub fun Shutdown(var self) {
+		match self.ops {
+			.Some(op) => {
+				let f = op.shutdown
+				f()
+			}
+			.None => {}
+		}
+	}
+
+	pub fun BoundPort(self) -> U16 {
+		match self.ops {
+			.Some(op) => {
+				let f = op.port
+				f()
+			}
+			.None => 0u16
+		}
+	}
+
+	pub fun ActiveConnections(self) -> I64 {
+		match self.ops {
+			.Some(op) => {
+				let f = op.active
+				f()
+			}
+			.None => 0
+		}
+	}
+}
+
+fun AcquirePooledCtx(rt: ^SharedHttpRuntime) -> RequestCtx {
+	(*rt).pool.With(p => (*p).Acquire())
+}
+
+fun ReleasePooledCtx(rt: ^SharedHttpRuntime, ctx: RequestCtx) {
+	(*rt).pool.With { p =>
+		var cm = ctx
+		(*p).Release(var cm)
+	}
+}
+
+fun BuildConnProtocol(rt: ^SharedHttpRuntime, session: smart_socket.Session) -> smart_socket.Protocol[HttpWireEvent] {
+	let st = box PerConnState{
+		phase: .ReadingHead
+		activeCtx: .None
+		decoder: BodyDecoder.New(.None, (*rt).cfg.limits)
+		requestsHandled: 0
+		outBuf: List[U8].WithCapacity(2048)
+		hasPendingOut: false
+		streamingMode: match (*rt).streamHandler {
+			.Some(_) => true
+			.None => false
+		}
+		earlyResponded: false
+		pendingErr: .None
+		pendingShared: .None
+		shouldClose: false
+		upgraded: false
+		sw: .None
+		peerSubject: ""
+	}
+
+	let httpProto = smart_socket.Protocol[HttpWireEvent]{
+		decode: (var rb) => DecodeHttpStep(rt, session, st, var rb)
+		encode: (_ev, var _out) => .Ok(.())
+	}
+	let sw = smart_socket.SwitchableProtocol[HttpWireEvent].New(httpProto)
+	(*st).sw = .Some(sw)
+	(*rt).conns.With { m => (*m).Set(session.Id(), st) }
+	sw.AsProtocol()
+}
+
+fun DecodeHttpStep(
+	rt: ^SharedHttpRuntime,
+	session: smart_socket.Session,
+	st: ^PerConnState,
+	var rb: smart_socket.ReadBuffer,
+) -> ?HttpWireEvent ! smart_socket.SocketError {
+	let cfg = (*rt).cfg
+	for true {
+		match (*st).phase {
+			.Closed => return .Ok(.None)
+			.Upgraded => return .Ok(.None)
+			.ReadingHead => {
+				let avail = rb.ReadableLen()
+				if avail <= 0 {
+					if (*st).hasPendingOut {
+						(*st).hasPendingOut = false
+						return .Ok(.Some(.FlushPending))
+					}
+					return .Ok(.None)
+				}
+				if (*st).peerSubject.Len() == 0 && session.IsTls() {
+					let remote = session.RemoteAddr()
+					let foundSubj = (*rt).peerMeta.With { m =>
+						match (*m).Get(remote) {
+							.Some(meta) => {
+								_ = (*m).Delete(remote)
+								meta.peerSubject
+							}
+							.None => ""
+						}
+					}
+					if foundSubj.Len() > 0 {
+						(*st).peerSubject = foundSubj
+					}
+				}
+				var ctx = AcquirePooledCtx(rt)
+				ctx.SetConnMeta(session.RemoteAddr(), session.IsTls(), (*st).peerSubject, (*st).requestsHandled + 1)
+				match ParseRequestHead(rb.ReadableSlice(), cfg.limits, var ctx) {
+					.Ok(.Incomplete) => {
+						ReleasePooledCtx(rt, ctx)
+						// Partial next request sits in ReadBuffer while earlier pipelined responses are buffered:
+						// flush immediately so there is zero stall!
+						if (*st).hasPendingOut {
+							(*st).hasPendingOut = false
+							return .Ok(.Some(.FlushPending))
+						}
+						return .Ok(.None)
+					}
+					.Ok(.Complete(headBytes, framing, keepAlive)) => {
+						rb.Consume(headBytes)
+						(*st).earlyResponded = false
+						let nextSeq = (*st).requestsHandled + 1
+						let effKeepAlive = if !keepAlive {
+							false
+						} else if cfg.maxKeepAliveRequests > 0 && nextSeq >= cfg.maxKeepAliveRequests {
+							false
+						} else {
+							true
+						}
+						ctx.SetKeepAlive(effKeepAlive)
+
+						if !(*st).streamingMode {
+							match framing {
+								.ContentLength(cl) => {
+									if cl > cfg.limits.maxBufferedBodyBytes {
+										ReleasePooledCtx(rt, ctx)
+										(*st).pendingErr = .Some(HttpError.PayloadTooLarge("body exceeds maxBufferedBodyBytes"))
+										(*st).shouldClose = true
+										(*st).phase = .Closed
+										return .Ok(.Some(.DispatchReady(0)))
+									}
+								}
+								_ => {}
+							}
+						}
+
+						(*st).decoder = BodyDecoder.New(framing, cfg.limits)
+						if (*st).streamingMode {
+							match (*rt).streamHandler {
+								.Some(sh) => {
+									ctx.MarkBodyStreamed()
+									sh(var ctx, .Head)
+									if ctx.respHandled {
+										(*st).earlyResponded = true
+									}
+								}
+								.None => {}
+							}
+						}
+
+						(*st).activeCtx = .Some(ctx)
+						if (*st).decoder.IsDone() {
+							return .Ok(.Some(.DispatchReady(rb.ReadableLen())))
+						}
+						if (*st).earlyResponded {
+							(*st).phase = .DrainingBody
+						} else {
+							(*st).phase = .ReadingBody
+						}
+					}
+					.Err(err) => {
+						ReleasePooledCtx(rt, ctx)
+						(*st).pendingErr = .Some(err)
+						(*st).shouldClose = true
+						(*st).phase = .Closed
+						return .Ok(.Some(.DispatchReady(0)))
+					}
+				}
+			}
+			.ReadingBody => {
+				if rb.ReadableLen() <= 0 {
+					return .Ok(.None)
+				}
+				let ctxVal = match (*st).activeCtx {
+					.Some(c) => c
+					.None => {
+						(*st).phase = .Closed
+						return .Ok(.None)
+					}
+				}
+				let ctxBox = box ctxVal
+				let isStream = (*st).streamingMode
+				let streamOpt = (*rt).streamHandler
+				let maxBuf = cfg.limits.maxBufferedBodyBytes
+				let stepRes = (*st).decoder.Feed(
+					rb.ReadableSlice(),
+					chunk => {
+						if isStream {
+							match streamOpt {
+								.Some(sh) => sh(var *ctxBox, .Chunk(chunk))
+								.None => {}
+							}
+						} else {
+							if (*ctxBox).Body().Len() + chunk.Len() > maxBuf {
+								return .Err(HttpError.PayloadTooLarge("body exceeds maxBufferedBodyBytes"))
+							}
+							(*ctxBox).AppendBodyBytes(chunk)
+						}
+						.Ok(.())
+					},
+					(*ctxBox).trailers,
+				)
+				match stepRes {
+					.Ok(step) => {
+						if step.consumed > 0 {
+							rb.Consume(step.consumed)
+						}
+						(*st).activeCtx = .Some(*ctxBox)
+						if step.done {
+							return .Ok(.Some(.DispatchReady(rb.ReadableLen())))
+						}
+						if step.consumed == 0 {
+							return .Ok(.None)
+						}
+					}
+					.Err(err) => {
+						ReleasePooledCtx(rt, *ctxBox)
+						(*st).activeCtx = .None
+						(*st).pendingErr = .Some(err)
+						(*st).shouldClose = true
+						(*st).phase = .Closed
+						return .Ok(.Some(.DispatchReady(0)))
+					}
+				}
+			}
+			.DrainingBody => {
+				var ctx = match (*st).activeCtx {
+					.Some(c) => c
+					.None => {
+						(*st).phase = .Closed
+						return .Ok(.None)
+					}
+				}
+				match (*st).decoder.DrainStep(rb.ReadableSlice()) {
+					.Ok(.Drained(consumed)) => {
+						if consumed > 0 {
+							rb.Consume(consumed)
+						}
+						(*st).activeCtx = .Some(ctx)
+						return .Ok(.Some(.DispatchReady(rb.ReadableLen())))
+					}
+					.Ok(.More(consumed)) => {
+						if consumed > 0 {
+							rb.Consume(consumed)
+						}
+						(*st).activeCtx = .Some(ctx)
+						if consumed == 0 || rb.ReadableLen() <= 0 {
+							return .Ok(.None)
+						}
+					}
+					.Ok(.ForceClose) => {
+						ctx.SetKeepAlive(false)
+						(*st).activeCtx = .Some(ctx)
+						return .Ok(.Some(.DispatchReady(0)))
+					}
+					.Err(_) => {
+						ctx.SetKeepAlive(false)
+						(*st).activeCtx = .Some(ctx)
+						return .Ok(.Some(.DispatchReady(0)))
+					}
+				}
+			}
+		}
+	}
+	.Ok(.None)
+}
+
+fun FlushConnOut(session: smart_socket.Session, st: ^PerConnState) {
+	if (*st).outBuf.Len() == 0 {
+		(*st).hasPendingOut = false
+		return
+	}
+	let n = (*st).outBuf.Len()
+	var wire = List[U8].WithCapacity(n)
+	wire.AppendSlice((*st).outBuf.AsSlice())
+	(*st).outBuf.Clear()
+	(*st).hasPendingOut = false
+	_ = session.WriteOwned(var wire)
+}
+
+fun BuildHttpProcessor(rt: ^SharedHttpRuntime) -> smart_socket.MessageProcessor[HttpWireEvent] {
+	smart_socket.MessageProcessor[HttpWireEvent]{
+		process: (session, ev) => {
+			let stOpt = (*rt).conns.With(m => (*m).Get(session.Id()))
+			let st = match stOpt {
+				.Some(s) => s
+				.None => return
+			}
+			match ev {
+				.FlushPending => {
+					FlushConnOut(session, st)
+				}
+				.UpgradedFrame(frame) => {
+					match (*rt).upgradedFrameCb {
+						.Some(cb) => cb(session, frame)
+						.None => {}
+					}
+				}
+				.DispatchReady(bufferedRemaining) => {
+					// 1. Handle protocol / smuggling / limit error response -> flush & close!
+					match (*st).pendingErr {
+						.Some(err) => {
+							(*st).pendingErr = .None
+							EncodeErrorResponse(err.statusCode, err.message, (*rt).cfg.serverHeader, (*st).outBuf)
+							FlushConnOut(session, st)
+							session.Close(false)
+							return
+						}
+						.None => {}
+					}
+
+					var ctx = match (*st).activeCtx {
+						.Some(c) => c
+						.None => return
+					}
+					(*st).activeCtx = .None
+
+					// 2. Zero-copy SharedBytes fast path for static GET routes when not in streaming mode.
+					let isGet = match ctx.Method() {
+						.Get => true
+						_ => false
+					}
+					if isGet && !(*st).streamingMode {
+						match (*rt).staticShared.Get(ctx.Path()) {
+							.Some(shared) => {
+								let keepAlive = ctx.KeepAlive()
+								(*st).requestsHandled += 1
+								ReleasePooledCtx(rt, ctx)
+								if (*st).outBuf.Len() == 0 &&
+										ShouldFlushNow(
+										keepAlive,
+										bufferedRemaining,
+										shared.Len(),
+										(*rt).cfg.flushThreshold,
+									) {
+									_ = session.WriteShared(shared)
+								} else {
+									bytes.AppendSlice((*st).outBuf, shared.AsSlice())
+									(*st).hasPendingOut = true
+									if ShouldFlushNow(
+											keepAlive,
+											bufferedRemaining,
+											(*st).outBuf.Len(),
+											(*rt).cfg.flushThreshold,
+										) {
+										FlushConnOut(session, st)
+									}
+								}
+								if !keepAlive {
+									FlushConnOut(session, st)
+									(*st).phase = .Closed
+									session.Close(false)
+								} else {
+									(*st).phase = .ReadingHead
+								}
+								return
+							}
+							.None => {}
+						}
+					}
+
+					// 3. Dispatch handler (streaming `.End` or buffered `HttpHandlerFn`).
+					if (*st).streamingMode {
+						if !(*st).earlyResponded {
+							match (*rt).streamHandler {
+								.Some(sh) => sh(var ctx, .End)
+								.None => {}
+							}
+						}
+					} else {
+						let h = (*rt).handler
+						h(var ctx)
+					}
+
+					// 4. Raw `Hijack()` handoff via `smart-socket`'s `Session.Hijack()`.
+					if ctx.IsHijackRequested() {
+						if ctx.respHandled &&
+								(ctx.RespHeaders().Len() > 0 || ctx.RespBody().Len() > 0 || ctx.StatusCode() != 200) {
+							_ = EncodeResponse(ctx, (*rt).cfg.serverHeader, (*st).outBuf)
+						}
+						FlushConnOut(session, st)
+						(*st).requestsHandled += 1
+						(*st).phase = .Upgraded
+						var sessMut = session
+						match sessMut.Hijack() {
+							.Ok(hconn) => match (*rt).hijackCb {
+								.Some(hcb) => hcb(session, var ctx, hconn)
+								.None => {}
+							}
+							.Err(_) => {
+								session.Close(true)
+							}
+						}
+						ReleasePooledCtx(rt, ctx)
+						return
+					}
+
+					// 5. `SwitchableProtocol` seamless hot upgrade (e.g. WebSocket / custom binary protocol).
+					if ctx.IsUpgradeRequested() {
+						FlushConnOut(session, st)
+						var switched = false
+						match (*rt).upgradeCb {
+							.Some(ucb) => match (*st).sw {
+								.Some(sw) => {
+									switched = ucb(session, var ctx, sw)
+								}
+								.None => {}
+							}
+							.None => {}
+						}
+						if switched {
+							(*st).requestsHandled += 1
+							(*st).phase = .Upgraded
+							ReleasePooledCtx(rt, ctx)
+							return
+						}
+					}
+
+					// 6. Standard HTTP/1.1 response encode + Gate 3 pool reset/zeroize + Gate 4 flush policy.
+					let keepAlive = ctx.KeepAlive()
+					match EncodeResponse(ctx, (*rt).cfg.serverHeader, (*st).outBuf) {
+						.Ok(_) => {
+							(*st).hasPendingOut = (*st).outBuf.Len() > 0
+						}
+						.Err(err) => {
+							(*st).outBuf.Clear()
+							EncodeErrorResponse(err.statusCode, err.message, (*rt).cfg.serverHeader, (*st).outBuf)
+							ReleasePooledCtx(rt, ctx)
+							FlushConnOut(session, st)
+							(*st).phase = .Closed
+							session.Close(false)
+							return
+						}
+					}
+
+					(*st).requestsHandled += 1
+					// Gate 3: Reset and zeroize ALL sensitive buffers before pool reuse!
+					ReleasePooledCtx(rt, ctx)
+
+					// Gate 4: Zero-delay flush when `!keepAlive || bufferedInput == 0 || outBuf >= flushThreshold`,
+					// otherwise coalesce pipelined responses into a single write syscall!
+					if ShouldFlushNow(keepAlive, bufferedRemaining, (*st).outBuf.Len(), (*rt).cfg.flushThreshold) {
+						FlushConnOut(session, st)
+					}
+
+					if !keepAlive {
+						FlushConnOut(session, st)
+						(*st).phase = .Closed
+						session.Close(false)
+					} else {
+						(*st).phase = .ReadingHead
+					}
+				}
+			}
+		}
+		onStateEvent: (session, ev) => match ev {
+			.SessionClosed => CleanupConn(rt, session.Id())
+			.SessionHijacked => CleanupConn(rt, session.Id())
+			.DecodeError(_) => CleanupConn(rt, session.Id())
+			.ReadIdle => {
+				session.Close(false)
+			}
+			_ => {}
+		}
+	}
+}
+
+fun CleanupConn(rt: ^SharedHttpRuntime, sid: I64) {
+	let stOpt = (*rt).conns.With { m =>
+		let found = (*m).Get(sid)
+		_ = (*m).Delete(sid)
+		found
+	}
+	match stOpt {
+		.Some(st) => {
+			match (*st).activeCtx {
+				.Some(ctx) => {
+					ReleasePooledCtx(rt, ctx)
+					(*st).activeCtx = .None
+				}
+				.None => {}
+			}
+			_ = ZeroizeBytes((*st).outBuf)
+			(*st).phase = .Closed
+		}
+		.None => {}
+	}
+}

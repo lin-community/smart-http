@@ -1,0 +1,465 @@
+//! Fast HTTP/1.1 response wire encoder, chunked response streaming, CRLF injection guard,
+//! and RFC 6455 WebSocket upgrade validation/handshake helpers.
+
+import bytes
+import std.encoding
+
+/// Returns `true` if outbound header `name` and `value` are safe against HTTP response-splitting injection.
+pub fun IsSafeOutboundHeader(name: String, value: String) -> Bool {
+	let nb = name.Bytes()
+	if nb.Len() == 0 {
+		return false
+	}
+	var i: I64 = 0
+	for i < nb.Len() {
+		if !IsTokenChar(nb[i]) {
+			return false
+		}
+		i += 1
+	}
+	let vb = value.Bytes()
+	var j: I64 = 0
+	for j < vb.Len() {
+		let c = vb[j]
+		if c == b'\r' || c == b'\n' || c == 0u8 || (c < 0x20u8 && c != b'\t') || c == 0x7Fu8 {
+			return false
+		}
+		j += 1
+	}
+	true
+}
+
+/// Appends decimal ASCII representation of non-negative `n` directly to `out` with zero string allocations.
+pub fun AppendDecimalI64(out: List[U8], n: I64) {
+	if n == 0 {
+		out.Push(b'0')
+		return
+	}
+	var v = n
+	if v < 0 {
+		out.Push(b'-')
+		v = -v
+	}
+	var digits: Array[U8, 20] = Array.Zero()
+	var len: I64 = 0
+	for v > 0 {
+		digits[len] = (b'0' as I64 + v % 10) as U8
+		v = v / 10
+		len += 1
+	}
+	var i = len - 1
+	for i >= 0 {
+		out.Push(digits[i])
+		i -= 1
+	}
+}
+
+/// Appends lowercase hexadecimal representation of non-negative `n` directly to `out`.
+pub fun AppendHexI64(out: List[U8], n: I64) {
+	if n <= 0 {
+		out.Push(b'0')
+		return
+	}
+	let hexChars = b"0123456789abcdef"
+	var digits: Array[U8, 16] = Array.Zero()
+	var v = n
+	var len: I64 = 0
+	for v > 0 {
+		digits[len] = hexChars[v & 0xF]
+		v = v >> 4
+		len += 1
+	}
+	var i = len - 1
+	for i >= 0 {
+		out.Push(digits[i])
+		i -= 1
+	}
+}
+
+/// Encodes `ctx`'s HTTP/1.1 response directly into `out`, enforcing CRLF header-splitting protection.
+pub fun EncodeResponse(ctx: RequestCtx, serverHeader: String, out: List[U8]) -> Unit ! HttpError {
+	let status = ctx.StatusCode()
+	let body = ctx.RespBody()
+	let isNoBodyStatus = (status >= 100 && status < 200) || status == 204 || status == 304
+	let isHeadReq = match ctx.Method() {
+		.Head => true
+		_ => false
+	}
+
+	bytes.AppendString(out, "HTTP/1.1 ")
+	AppendDecimalI64(out, status)
+	out.Push(b' ')
+	bytes.AppendString(out, StatusReason(status))
+	bytes.AppendString(out, "\r\n")
+
+	var hasContentLength = false
+	var hasTransferEncoding = false
+	var hasConnection = false
+	var hasServer = false
+
+	let hdrs = ctx.RespHeaders()
+	var i: I64 = 0
+	for i < hdrs.Len() {
+		let h = hdrs[i]
+		if !IsSafeOutboundHeader(h.name, h.value) {
+			return .Err(HttpError.Smuggling("invalid CRLF or control character in outbound response header"))
+		}
+		if bytes.AsciiEqualFold(h.name, "content-length") {
+			hasContentLength = true
+		} else if bytes.AsciiEqualFold(h.name, "transfer-encoding") {
+			hasTransferEncoding = true
+		} else if bytes.AsciiEqualFold(h.name, "connection") {
+			hasConnection = true
+		} else if bytes.AsciiEqualFold(h.name, "server") {
+			hasServer = true
+		}
+		bytes.AppendString(out, h.name)
+		bytes.AppendString(out, ": ")
+		bytes.AppendString(out, h.value)
+		bytes.AppendString(out, "\r\n")
+		i += 1
+	}
+
+	if !hasServer && serverHeader.Len() > 0 {
+		bytes.AppendString(out, "Server: ")
+		bytes.AppendString(out, serverHeader)
+		bytes.AppendString(out, "\r\n")
+	}
+
+	if !isNoBodyStatus && !hasContentLength && !hasTransferEncoding {
+		bytes.AppendString(out, "Content-Length: ")
+		AppendDecimalI64(out, body.Len())
+		bytes.AppendString(out, "\r\n")
+	}
+
+	if !hasConnection && status != 101 {
+		if ctx.KeepAlive() {
+			bytes.AppendString(out, "Connection: keep-alive\r\n")
+		} else {
+			bytes.AppendString(out, "Connection: close\r\n")
+		}
+	}
+
+	bytes.AppendString(out, "\r\n")
+	if !isNoBodyStatus && !isHeadReq && body.Len() > 0 {
+		bytes.AppendSlice(out, body)
+	}
+	.Ok(.())
+}
+
+/// Encodes a deterministic error response with `Connection: close` directly into `out`.
+pub fun EncodeErrorResponse(statusCode: I64, message: String, serverHeader: String, out: List[U8]) {
+	let body = if message.Len() > 0 {
+		message
+	} else {
+		StatusReason(statusCode)
+	}
+	bytes.AppendString(out, "HTTP/1.1 ")
+	AppendDecimalI64(out, statusCode)
+	out.Push(b' ')
+	bytes.AppendString(out, StatusReason(statusCode))
+	bytes.AppendString(out, "\r\n")
+	if serverHeader.Len() > 0 {
+		bytes.AppendString(out, "Server: ")
+		bytes.AppendString(out, serverHeader)
+		bytes.AppendString(out, "\r\n")
+	}
+	bytes.AppendString(out, "Content-Type: text/plain; charset=utf-8\r\n")
+	bytes.AppendString(out, "Content-Length: ")
+	AppendDecimalI64(out, body.Bytes().Len())
+	bytes.AppendString(out, "\r\nConnection: close\r\n\r\n")
+	bytes.AppendString(out, body)
+}
+
+/// Streaming HTTP/1.1 `Transfer-Encoding: chunked` response encoder (bounded O(chunk) RAM).
+pub struct ChunkedResponseEncoder {
+	headWritten: Bool
+	finished: Bool
+}
+
+def ChunkedResponseEncoder {
+	/// Creates a new `ChunkedResponseEncoder`.
+	pub fun New() -> ChunkedResponseEncoder {
+		ChunkedResponseEncoder{ headWritten: false; finished: false }
+	}
+
+	/// Encodes the HTTP/1.1 chunked response status-line and headers into `out`.
+	pub fun EncodeHead(
+		var self,
+		statusCode: I64,
+		headers: Slice[HeaderEntry],
+		keepAlive: Bool,
+		serverHeader: String,
+		out: List[U8],
+	) -> Unit ! HttpError {
+		if self.headWritten {
+			return .Err(HttpError.New(.Protocol, 500, "chunked response head already encoded"))
+		}
+		bytes.AppendString(out, "HTTP/1.1 ")
+		AppendDecimalI64(out, statusCode)
+		out.Push(b' ')
+		bytes.AppendString(out, StatusReason(statusCode))
+		bytes.AppendString(out, "\r\n")
+
+		var hasServer = false
+		var i: I64 = 0
+		for i < headers.Len() {
+			let h = headers[i]
+			if !IsSafeOutboundHeader(h.name, h.value) {
+				return .Err(HttpError.Smuggling("invalid outbound header in chunked response"))
+			}
+			if bytes.AsciiEqualFold(h.name, "content-length") ||
+					bytes.AsciiEqualFold(h.name, "transfer-encoding") ||
+					bytes.AsciiEqualFold(h.name, "connection") {
+				i += 1
+				continue
+			}
+			if bytes.AsciiEqualFold(h.name, "server") {
+				hasServer = true
+			}
+			bytes.AppendString(out, h.name)
+			bytes.AppendString(out, ": ")
+			bytes.AppendString(out, h.value)
+			bytes.AppendString(out, "\r\n")
+			i += 1
+		}
+		if !hasServer && serverHeader.Len() > 0 {
+			bytes.AppendString(out, "Server: ")
+			bytes.AppendString(out, serverHeader)
+			bytes.AppendString(out, "\r\n")
+		}
+		bytes.AppendString(out, "Transfer-Encoding: chunked\r\n")
+		if keepAlive {
+			bytes.AppendString(out, "Connection: keep-alive\r\n\r\n")
+		} else {
+			bytes.AppendString(out, "Connection: close\r\n\r\n")
+		}
+		self.headWritten = true
+		.Ok(.())
+	}
+
+	/// Encodes one non-empty chunk frame (`<hex>\r\n<payload>\r\n`) into `out`.
+	pub fun EncodeChunk(self, chunk: Slice[U8], out: List[U8]) -> Unit ! HttpError {
+		if !self.headWritten || self.finished {
+			return .Err(HttpError.New(.Protocol, 500, "invalid chunked encoder state"))
+		}
+		if chunk.Len() == 0 {
+			return .Ok(.())
+		}
+		AppendHexI64(out, chunk.Len())
+		bytes.AppendString(out, "\r\n")
+		bytes.AppendSlice(out, chunk)
+		bytes.AppendString(out, "\r\n")
+		.Ok(.())
+	}
+
+	/// Encodes the terminating `0\r\n` chunk, optional validated trailers, and final `\r\n`.
+	pub fun EncodeFinal(var self, trailers: Slice[HeaderEntry], out: List[U8]) -> Unit ! HttpError {
+		if !self.headWritten || self.finished {
+			return .Err(HttpError.New(.Protocol, 500, "invalid chunked encoder state for final chunk"))
+		}
+		bytes.AppendString(out, "0\r\n")
+		var i: I64 = 0
+		for i < trailers.Len() {
+			let h = trailers[i]
+			if !IsSafeOutboundHeader(h.name, h.value) {
+				return .Err(HttpError.Smuggling("invalid outbound trailer header"))
+			}
+			bytes.AppendString(out, h.name)
+			bytes.AppendString(out, ": ")
+			bytes.AppendString(out, h.value)
+			bytes.AppendString(out, "\r\n")
+			i += 1
+		}
+		bytes.AppendString(out, "\r\n")
+		self.finished = true
+		.Ok(.())
+	}
+}
+
+/// Validates an RFC 6455 HTTP/1.1 WebSocket Upgrade request and returns the trimmed `Sec-WebSocket-Key`.
+pub fun ValidateWebSocketUpgrade(ctx: RequestCtx) -> String ! HttpError {
+	match ctx.Method() {
+		.Get => {}
+		_ => return .Err(HttpError.New(.UpgradeRejected, 405, "WebSocket upgrade requires GET"))
+	}
+	if !ctx.Version().Eq(.Http11) {
+		return .Err(HttpError.New(.UpgradeRejected, 426, "WebSocket upgrade requires HTTP/1.1"))
+	}
+	let upg = match ctx.Header("Upgrade") {
+		.Some(v) => v
+		.None => return .Err(HttpError.New(.UpgradeRejected, 400, "missing Upgrade header"))
+	}
+	if !bytes.AsciiEqualFold(upg, "websocket") {
+		return .Err(HttpError.New(.UpgradeRejected, 400, "Upgrade header is not websocket"))
+	}
+	let conn = match ctx.Header("Connection") {
+		.Some(v) => v
+		.None => return .Err(HttpError.New(.UpgradeRejected, 400, "missing Connection header"))
+	}
+	if !HeaderListContainsToken(conn, "upgrade") {
+		return .Err(HttpError.New(.UpgradeRejected, 400, "Connection header missing Upgrade token"))
+	}
+	let ver = match ctx.Header("Sec-WebSocket-Version") {
+		.Some(v) => v
+		.None => return .Err(HttpError.New(.UpgradeRejected, 400, "missing Sec-WebSocket-Version"))
+	}
+	if ver != "13" {
+		return .Err(HttpError.New(.UpgradeRejected, 426, "unsupported Sec-WebSocket-Version (expected 13)"))
+	}
+	let key = match ctx.Header("Sec-WebSocket-Key") {
+		.Some(v) => v
+		.None => return .Err(HttpError.New(.UpgradeRejected, 400, "missing Sec-WebSocket-Key"))
+	}
+	if key.Bytes().Len() != 24 {
+		return .Err(HttpError.New(.UpgradeRejected, 400, "Sec-WebSocket-Key must be 24-char base64"))
+	}
+	match encoding.Base64Decode(key) {
+		.Ok(raw) => {
+			if raw.Len() != 16 {
+				return .Err(HttpError.New(.UpgradeRejected, 400, "Sec-WebSocket-Key must decode to 16 bytes"))
+			}
+		}
+		.Err(_) => return .Err(HttpError.New(.UpgradeRejected, 400, "invalid base64 in Sec-WebSocket-Key"))
+	}
+	.Ok(key)
+}
+
+fun HeaderListContainsToken(value: String, tokenLower: String) -> Bool {
+	let raw = value.Bytes()
+	let tok = tokenLower.Bytes()
+	var start: I64 = 0
+	var i: I64 = 0
+	for i <= raw.Len() {
+		if i == raw.Len() || raw[i] == b',' {
+			let .(ts, te) = TrimOwsRange(raw, start, i)
+			if te - ts == tok.Len() && SliceEqFoldLower(raw[ts..te], tok) {
+				return true
+			}
+			start = i + 1
+		}
+		i += 1
+	}
+	false
+}
+
+@NoGC
+fun Rotl32(x: U32, bits: U32) -> U32 {
+	(x << bits) | (x >> (32u32 - bits))
+}
+
+/// Pure-Lin FIPS 180-4 SHA-1 used exclusively for RFC 6455 §1.3 `Sec-WebSocket-Accept`.
+fun Sha1Digest(input: Slice[U8]) -> List[U8] {
+	let msgLen = input.Len()
+	let bitLen = msgLen as U64 * 8u64
+	let rem = (msgLen + 9) % 64
+	let padZero = if rem == 0 { 0 } else { 64 - rem }
+	let padded = List[U8].WithCapacity(msgLen + 9 + padZero)
+	bytes.AppendSlice(padded, input)
+	padded.Push(0x80u8)
+	var pz: I64 = 0
+	for pz < padZero {
+		padded.Push(0u8)
+		pz += 1
+	}
+	bytes.AppendU64Be(padded, bitLen)
+
+	var h0: U32 = 0x67452301u32
+	var h1: U32 = 0xEFCDAB89u32
+	var h2: U32 = 0x98BADCFEu32
+	var h3: U32 = 0x10325476u32
+	var h4: U32 = 0xC3D2E1F0u32
+	var w: Array[U32, 80] = Array.Zero()
+
+	var off: I64 = 0
+	for off < padded.Len() {
+		var i: I64 = 0
+		for i < 16 {
+			let b = off + i * 4
+			w[i] = ((padded[b] as U32) << 24u32) | ((padded[b + 1] as U32) << 16u32) |
+				((padded[b + 2] as U32) << 8u32) | (padded[b + 3] as U32)
+			i += 1
+		}
+		for i < 80 {
+			w[i] = Rotl32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1u32)
+			i += 1
+		}
+		var a = h0
+		var b = h1
+		var c = h2
+		var d = h3
+		var e = h4
+		var t: I64 = 0
+		for t < 80 {
+			let f: U32 = if t < 20 {
+				(b & c) | (~b & d)
+			} else if t < 40 {
+				b ^ c ^ d
+			} else if t < 60 {
+				(b & c) | (b & d) | (c & d)
+			} else {
+				b ^ c ^ d
+			}
+			let k: U32 = if t < 20 {
+				0x5A827999u32
+			} else if t < 40 {
+				0x6ED9EBA1u32
+			} else if t < 60 {
+				0x8F1BBCDCu32
+			} else {
+				0xCA62C1D6u32
+			}
+			let tmp = Rotl32(a, 5u32) + f + e + k + w[t]
+			e = d
+			d = c
+			c = Rotl32(b, 30u32)
+			b = a
+			a = tmp
+			t += 1
+		}
+		h0 = h0 + a
+		h1 = h1 + b
+		h2 = h2 + c
+		h3 = h3 + d
+		h4 = h4 + e
+		off += 64
+	}
+
+	let out = List[U8].WithCapacity(20)
+	bytes.AppendU32Be(out, h0)
+	bytes.AppendU32Be(out, h1)
+	bytes.AppendU32Be(out, h2)
+	bytes.AppendU32Be(out, h3)
+	bytes.AppendU32Be(out, h4)
+	out
+}
+
+/// Computes the RFC 6455 §1.3 `Sec-WebSocket-Accept` header value for `secWebSocketKey`.
+pub fun ComputeWebSocketAccept(secWebSocketKey: String) -> String {
+	let combined = secWebSocketKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+	let digest = Sha1Digest(combined.Bytes())
+	encoding.Base64Encode(digest.AsSlice())
+}
+
+/// Encodes an RFC 6455 `101 Switching Protocols` WebSocket handshake response into `out`.
+pub fun EncodeWebSocketUpgradeResponse(acceptKey: String, subprotocol: String, out: List[U8]) -> Unit ! HttpError {
+	if !IsSafeOutboundHeader("Sec-WebSocket-Accept", acceptKey) {
+		return .Err(HttpError.Smuggling("invalid Sec-WebSocket-Accept value"))
+	}
+	bytes.AppendString(out, "HTTP/1.1 101 Switching Protocols\r\n")
+	bytes.AppendString(out, "Upgrade: websocket\r\n")
+	bytes.AppendString(out, "Connection: Upgrade\r\n")
+	bytes.AppendString(out, "Sec-WebSocket-Accept: ")
+	bytes.AppendString(out, acceptKey)
+	bytes.AppendString(out, "\r\n")
+	if subprotocol.Len() > 0 {
+		if !IsSafeOutboundHeader("Sec-WebSocket-Protocol", subprotocol) {
+			return .Err(HttpError.Smuggling("invalid Sec-WebSocket-Protocol value"))
+		}
+		bytes.AppendString(out, "Sec-WebSocket-Protocol: ")
+		bytes.AppendString(out, subprotocol)
+		bytes.AppendString(out, "\r\n")
+	}
+	bytes.AppendString(out, "\r\n")
+	.Ok(.())
+}

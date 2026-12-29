@@ -1,0 +1,87 @@
+//! Micro-benchmarks for RFC 9112 parsing, zero-alloc RadixRouter lookup,
+//! pooled RequestCtx reset/zeroization, and coalesced p=16 pipelined batching.
+
+@file:When(BuildTarget.IS_TEST)
+
+import bytes
+import std.testing
+
+@Bench
+fun BenchParseRequestHead(b: ^testing.Bench) {
+	let raw = b"GET /api/v1/items?limit=20&offset=0 HTTP/1.1\r\nHost: api.example.com\r\nUser-Agent: smart-http-bench/1.0\r\nAccept: application/json\r\nConnection: keep-alive\r\n\r\n"
+	let lim = HttpLimits.Default()
+	let ctxBox = box RequestCtx.New(1)
+	b.SetBytes(raw.Len())
+	b.Iter { =>
+		let res = ParseRequestHead(raw, lim, var *ctxBox)
+		let z = (*ctxBox).Reset()
+		b.Keep(z + (match res {
+			.Ok(_) => 1
+			.Err(_) => 0
+		}))
+	}
+}
+
+@Bench
+fun BenchRadixRouterStaticLookup(b: ^testing.Bench) {
+	var router = RadixRouter.New()
+	_ = router.Get("/api/v1/health", (var ctx) => ctx.SetStatus(200))
+	_ = router.Get("/api/v1/users/me", (var ctx) => ctx.SetStatus(200))
+	_ = router.Get("/api/v1/users/:id/posts/:postId", (var ctx) => ctx.SetStatus(200))
+	_ = router.Get("/static/*filepath", (var ctx) => ctx.SetStatus(200))
+	let params = List[KeyValue].WithCapacity(4)
+	b.Iter { =>
+		let matched = match router.Lookup(.Get, "/api/v1/users/me", params) {
+			.Matched(_) => 1
+			_ => 0
+		}
+		b.Keep(matched)
+	}
+}
+
+@Bench
+fun BenchRadixRouterParamLookup(b: ^testing.Bench) {
+	var router = RadixRouter.New()
+	_ = router.Get("/api/v1/users/:id/posts/:postId", (var ctx) => ctx.SetStatus(200))
+	let params = List[KeyValue].WithCapacity(4)
+	b.Iter { =>
+		params.Clear()
+		let matched = match router.Lookup(.Get, "/api/v1/users/42/posts/99", params) {
+			.Matched(_) => params.Len()
+			_ => 0
+		}
+		b.Keep(matched)
+	}
+}
+
+@Bench
+fun BenchRequestCtxResetAndZeroize(b: ^testing.Bench) {
+	let ctxBox = box RequestCtx.New(1)
+	b.Iter { =>
+		(*ctxBox).AddRequestHeader("Authorization", "Bearer secret-token-value")
+		(*ctxBox).AddCookie("session", "abcdef0123456789")
+		(*ctxBox).AppendBodyBytes(b"payload-bytes-for-zeroization-bench")
+		let z = (*ctxBox).Reset()
+		b.Keep(z)
+	}
+}
+
+@Bench
+fun BenchPipelined16CoalescedBatch(b: ^testing.Bench) {
+	let pipe16 = List[U8].WithCapacity(1024)
+	var k: I64 = 0
+	for k < 16 {
+		bytes.AppendString(pipe16, "GET /ping HTTP/1.1\r\nHost: a\r\n\r\n")
+		k += 1
+	}
+	let wire = pipe16.AsSlice()
+	let cfg = HttpServerConfig.Default()
+	let poolBox = box RequestCtxPool.New(4)
+	let engBox = box HttpConnEngine.New(cfg, "127.0.0.1:9000", false, "")
+	let handler: HttpHandlerFn = (var ctx) => ctx.Text(200, "pong")
+	b.SetBytes(wire.Len())
+	b.Iter { =>
+		let res = (*engBox).Feed(wire, var *poolBox, handler) { _out => }
+		b.Keep(res.requestsCompleted + res.flushCount)
+	}
+}

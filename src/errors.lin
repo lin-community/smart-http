@@ -1,0 +1,351 @@
+//! Errors, HTTP status metadata, resource limits, and server configuration for `smart-http`.
+
+/// Package version matching `lin.toml`.
+pub const VERSION: String = "0.1.0"
+
+/// Classification of HTTP parsing, framing, limit, security, and transport errors.
+pub enum HttpErrorKind {
+	BadRequest
+	SmugglingRejected
+	PayloadTooLarge
+	UriTooLong
+	HeadersTooLarge
+	LengthRequired
+	VersionNotSupported
+	MethodNotAllowed
+	NotFound
+	NotImplemented
+	InvalidConfig
+	Protocol
+	UpgradeRejected
+	Io
+	Tls
+	Closed
+}
+
+def HttpErrorKind {
+	/// Returns `true` when both error kinds are identical.
+	@NoGC
+	pub fun Eq(self, other: HttpErrorKind) -> Bool {
+		match self {
+			.BadRequest => match other {
+				.BadRequest => true
+				_ => false
+			}
+			.SmugglingRejected => match other {
+				.SmugglingRejected => true
+				_ => false
+			}
+			.PayloadTooLarge => match other {
+				.PayloadTooLarge => true
+				_ => false
+			}
+			.UriTooLong => match other {
+				.UriTooLong => true
+				_ => false
+			}
+			.HeadersTooLarge => match other {
+				.HeadersTooLarge => true
+				_ => false
+			}
+			.LengthRequired => match other {
+				.LengthRequired => true
+				_ => false
+			}
+			.VersionNotSupported => match other {
+				.VersionNotSupported => true
+				_ => false
+			}
+			.MethodNotAllowed => match other {
+				.MethodNotAllowed => true
+				_ => false
+			}
+			.NotFound => match other {
+				.NotFound => true
+				_ => false
+			}
+			.NotImplemented => match other {
+				.NotImplemented => true
+				_ => false
+			}
+			.InvalidConfig => match other {
+				.InvalidConfig => true
+				_ => false
+			}
+			.Protocol => match other {
+				.Protocol => true
+				_ => false
+			}
+			.UpgradeRejected => match other {
+				.UpgradeRejected => true
+				_ => false
+			}
+			.Io => match other {
+				.Io => true
+				_ => false
+			}
+			.Tls => match other {
+				.Tls => true
+				_ => false
+			}
+			.Closed => match other {
+				.Closed => true
+				_ => false
+			}
+		}
+	}
+
+	/// Returns the canonical lowercase label for this error kind.
+	pub fun ToString(self) -> String {
+		match self {
+			.BadRequest => "bad_request"
+			.SmugglingRejected => "smuggling_rejected"
+			.PayloadTooLarge => "payload_too_large"
+			.UriTooLong => "uri_too_long"
+			.HeadersTooLarge => "headers_too_large"
+			.LengthRequired => "length_required"
+			.VersionNotSupported => "version_not_supported"
+			.MethodNotAllowed => "method_not_allowed"
+			.NotFound => "not_found"
+			.NotImplemented => "not_implemented"
+			.InvalidConfig => "invalid_config"
+			.Protocol => "protocol"
+			.UpgradeRejected => "upgrade_rejected"
+			.Io => "io"
+			.Tls => "tls"
+			.Closed => "closed"
+		}
+	}
+}
+
+/// Structured HTTP error carrying machine-matchable `kind`, wire `statusCode`, and `message`.
+pub struct HttpError {
+	pub kind: HttpErrorKind
+	pub statusCode: I64
+	pub message: String
+}
+
+def HttpError {
+	/// Creates a new `HttpError` with explicit `kind`, HTTP `statusCode`, and `message`.
+	pub fun New(kind: HttpErrorKind, statusCode: I64, message: String) -> HttpError {
+		HttpError{ kind: kind; statusCode: statusCode; message: message }
+	}
+
+	/// Creates a `400 Bad Request` error.
+	pub fun BadRequest(message: String) -> HttpError {
+		HttpError{ kind: .BadRequest; statusCode: 400; message: message }
+	}
+
+	/// Creates a `400 Bad Request` request-smuggling defense error.
+	pub fun Smuggling(message: String) -> HttpError {
+		HttpError{ kind: .SmugglingRejected; statusCode: 400; message: message }
+	}
+
+	/// Creates a `413 Payload Too Large` error.
+	pub fun PayloadTooLarge(message: String) -> HttpError {
+		HttpError{ kind: .PayloadTooLarge; statusCode: 413; message: message }
+	}
+
+	/// Creates a `414 URI Too Long` error.
+	pub fun UriTooLong(message: String) -> HttpError {
+		HttpError{ kind: .UriTooLong; statusCode: 414; message: message }
+	}
+
+	/// Creates a `431 Request Header Fields Too Large` error.
+	pub fun HeadersTooLarge(message: String) -> HttpError {
+		HttpError{ kind: .HeadersTooLarge; statusCode: 431; message: message }
+	}
+
+	/// Creates a `505 HTTP Version Not Supported` error.
+	pub fun VersionNotSupported(message: String) -> HttpError {
+		HttpError{ kind: .VersionNotSupported; statusCode: 505; message: message }
+	}
+
+	/// Creates a `501 Not Implemented` error.
+	pub fun NotImplemented(message: String) -> HttpError {
+		HttpError{ kind: .NotImplemented; statusCode: 501; message: message }
+	}
+
+	/// Creates an `.InvalidConfig` error.
+	pub fun InvalidConfig(message: String) -> HttpError {
+		HttpError{ kind: .InvalidConfig; statusCode: 500; message: message }
+	}
+
+	/// Formats this error as `<kind> (<status>): <message>`.
+	pub fun ToString(self) -> String {
+		self.kind.ToString() + " (" + self.statusCode.ToString() + "): " + self.message
+	}
+}
+
+/// Returns the standard RFC 9110 reason phrase for `statusCode`.
+pub fun StatusReason(statusCode: I64) -> String {
+	match statusCode {
+		100 => "Continue"
+		101 => "Switching Protocols"
+		200 => "OK"
+		201 => "Created"
+		202 => "Accepted"
+		204 => "No Content"
+		206 => "Partial Content"
+		301 => "Moved Permanently"
+		302 => "Found"
+		304 => "Not Modified"
+		307 => "Temporary Redirect"
+		308 => "Permanent Redirect"
+		400 => "Bad Request"
+		401 => "Unauthorized"
+		403 => "Forbidden"
+		404 => "Not Found"
+		405 => "Method Not Allowed"
+		408 => "Request Timeout"
+		409 => "Conflict"
+		411 => "Length Required"
+		413 => "Payload Too Large"
+		414 => "URI Too Long"
+		415 => "Unsupported Media Type"
+		426 => "Upgrade Required"
+		429 => "Too Many Requests"
+		431 => "Request Header Fields Too Large"
+		500 => "Internal Server Error"
+		501 => "Not Implemented"
+		502 => "Bad Gateway"
+		503 => "Service Unavailable"
+		504 => "Gateway Timeout"
+		505 => "HTTP Version Not Supported"
+		_ => "Unknown"
+	}
+}
+
+/// Strict configurable RFC 9112 resource and anti-smuggling bounds.
+pub struct HttpLimits {
+	/// Maximum request-target (URI) length in bytes (`414 URI Too Long`).
+	pub maxUriBytes: I64 = 8_192
+	/// Maximum HTTP method token length in bytes (`400 Bad Request`).
+	pub maxMethodBytes: I64 = 16
+	/// Maximum single header line length in bytes (`431 Request Header Fields Too Large`).
+	pub maxHeaderLineBytes: I64 = 8_192
+	/// Maximum total request head (request-line + headers) bytes (`431 Request Header Fields Too Large`).
+	pub maxHeaderBytes: I64 = 65_536
+	/// Maximum number of request headers (`431 Request Header Fields Too Large`).
+	pub maxHeaderCount: I64 = 100
+	/// Maximum total request body bytes (`413 Payload Too Large`).
+	pub maxBodyBytes: I64 = 10_485_760
+	/// Maximum body bytes buffered in `RequestCtx` when not using streaming body mode (`413`).
+	pub maxBufferedBodyBytes: I64 = 2_097_152
+	/// Maximum single chunk-extension length in bytes (`400 Bad Request`).
+	pub maxChunkExtBytes: I64 = 256
+	/// Maximum number of chunked trailer headers (`431 Request Header Fields Too Large`).
+	pub maxTrailerCount: I64 = 16
+	/// Maximum total chunked trailer section bytes (`431 Request Header Fields Too Large`).
+	pub maxTrailerBytes: I64 = 4_096
+	/// Maximum unread body bytes silently drained to keep a pipelined connection alive before forcing close.
+	pub maxDrainBytes: I64 = 65_536
+}
+
+def HttpLimits {
+	/// Returns strict default RFC 9112 limits.
+	pub fun Default() -> HttpLimits {
+		HttpLimits{}
+	}
+
+	/// Validates that all configured limits are positive and self-consistent.
+	pub fun Validate(self) -> Unit ! HttpError {
+		if self.maxUriBytes <= 0 {
+			return .Err(HttpError.InvalidConfig("maxUriBytes must be > 0"))
+		}
+		if self.maxMethodBytes <= 0 {
+			return .Err(HttpError.InvalidConfig("maxMethodBytes must be > 0"))
+		}
+		if self.maxHeaderLineBytes <= 0 {
+			return .Err(HttpError.InvalidConfig("maxHeaderLineBytes must be > 0"))
+		}
+		if self.maxHeaderBytes <= 0 {
+			return .Err(HttpError.InvalidConfig("maxHeaderBytes must be > 0"))
+		}
+		if self.maxHeaderCount <= 0 {
+			return .Err(HttpError.InvalidConfig("maxHeaderCount must be > 0"))
+		}
+		if self.maxBodyBytes < 0 {
+			return .Err(HttpError.InvalidConfig("maxBodyBytes must be >= 0"))
+		}
+		if self.maxBufferedBodyBytes < 0 {
+			return .Err(HttpError.InvalidConfig("maxBufferedBodyBytes must be >= 0"))
+		}
+		if self.maxChunkExtBytes < 0 {
+			return .Err(HttpError.InvalidConfig("maxChunkExtBytes must be >= 0"))
+		}
+		if self.maxTrailerCount < 0 {
+			return .Err(HttpError.InvalidConfig("maxTrailerCount must be >= 0"))
+		}
+		if self.maxTrailerBytes < 0 {
+			return .Err(HttpError.InvalidConfig("maxTrailerBytes must be >= 0"))
+		}
+		if self.maxDrainBytes < 0 {
+			return .Err(HttpError.InvalidConfig("maxDrainBytes must be >= 0"))
+		}
+		.Ok(.())
+	}
+}
+
+/// Server-wide HTTP/1.1 keep-alive, pipelined batching, buffer, and limit configuration.
+pub struct HttpServerConfig {
+	pub limits: HttpLimits = HttpLimits{}
+	/// Maximum requests per keep-alive connection (`0` = unlimited default).
+	pub maxKeepAliveRequests: I64 = 0
+	/// Coalesced outbound write flush threshold in bytes (Gate 4 batching ceiling).
+	pub flushThreshold: I64 = 32_768
+	/// Initial read chunk size passed to `smart-socket`.
+	pub readBufferBytes: I64 = 16_384
+	/// Hard maximum `smart-socket` `ReadBuffer` memory ceiling per connection.
+	pub maxReadBufferBytes: I64 = 1_048_576
+	/// Bounded outbound write queue capacity per `smart-socket` session.
+	pub writeQueueCap: I64 = 256
+	/// Maximum single coalesced write batch size in `smart-socket`.
+	pub writeBatchMaxBytes: I64 = 131_072
+	/// Maximum concurrent connections accepted by `smart-socket`.
+	pub maxConnections: I64 = 4_096
+	/// Read idle timeout in milliseconds (`0` disables).
+	pub readIdleMs: I64 = 60_000
+	/// Write idle timeout in milliseconds (`0` disables).
+	pub writeIdleMs: I64 = 0
+	/// Enables `TCP_NODELAY` for zero-delay `p=1` flushes.
+	pub noDelay: Bool = true
+	/// Default `Server` header value (empty string omits the header).
+	pub serverHeader: String = "smart-http/0.1"
+	/// Maximum pooled `RequestCtx` instances retained in the pool.
+	pub ctxPoolCap: I64 = 256
+}
+
+def HttpServerConfig {
+	/// Returns default server configuration (unlimited keep-alive, 32 KiB flush threshold, TCP_NODELAY).
+	pub fun Default() -> HttpServerConfig {
+		HttpServerConfig{}
+	}
+
+	/// Validates server configuration and embedded `HttpLimits`.
+	pub fun Validate(self) -> Unit ! HttpError {
+		try self.limits.Validate()
+		if self.maxKeepAliveRequests < 0 {
+			return .Err(HttpError.InvalidConfig("maxKeepAliveRequests must be >= 0"))
+		}
+		if self.flushThreshold <= 0 {
+			return .Err(HttpError.InvalidConfig("flushThreshold must be > 0"))
+		}
+		if self.readBufferBytes <= 0 || self.maxReadBufferBytes <= 0 {
+			return .Err(HttpError.InvalidConfig("read buffer sizes must be > 0"))
+		}
+		if self.maxReadBufferBytes < self.limits.maxHeaderBytes {
+			return .Err(HttpError.InvalidConfig("maxReadBufferBytes must be >= limits.maxHeaderBytes"))
+		}
+		if self.writeQueueCap <= 0 || self.writeBatchMaxBytes <= 0 {
+			return .Err(HttpError.InvalidConfig("write queue sizes must be > 0"))
+		}
+		if self.maxConnections <= 0 {
+			return .Err(HttpError.InvalidConfig("maxConnections must be > 0"))
+		}
+		if self.ctxPoolCap < 0 {
+			return .Err(HttpError.InvalidConfig("ctxPoolCap must be >= 0"))
+		}
+		.Ok(.())
+	}
+}

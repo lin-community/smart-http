@@ -1,0 +1,377 @@
+//! Sans-IO core tests covering Gate 2 (streaming large bodies & unread drain/close),
+//! Gate 3 (pooled RequestCtx zero-leak isolation), and Gate 4 (radix router, coalesced
+//! pipelined batching, keep-alive limits, and RFC 6455 WebSocket upgrade handshake).
+
+@file:When(BuildTarget.IS_TEST)
+
+import bytes
+import std.testing
+
+@Test
+fun TestGate2StreamingLargeBodyBoundsAndChunkedTrailers(t: ^testing.Test) {
+	// 1. Stream 2 MiB Content-Length upload in 4 KiB slices with ZERO body buffering in RequestCtx!
+	var cfg = HttpServerConfig.Default()
+	cfg.limits.maxBodyBytes = 4_194_304
+	cfg.limits.maxBufferedBodyBytes = 4_096 // Much smaller than 2 MiB: proves streaming bypasses buffering!
+	var pool = RequestCtxPool.New(4)
+	var eng = HttpConnEngine.New(cfg, "127.0.0.1:1234", false, "")
+
+	let totalTarget: I64 = 2 * 1024 * 1024
+	let streamedBytes = box 0
+	let maxCtxBodyObserved = box 0
+	let flushed = List[U8].New()
+
+	let streamHandler: StreamBodyHandlerFn = (var ctx, ev) => match ev {
+		.Head => {}
+		.Chunk(chunk) => {
+			*streamedBytes = *streamedBytes + chunk.Len()
+			if ctx.Body().Len() > *maxCtxBodyObserved {
+				*maxCtxBodyObserved = ctx.Body().Len()
+			}
+		}
+		.End => {
+			ctx.Text(200, "streamed=" + (*streamedBytes).ToString())
+		}
+	}
+
+	let headWire = "POST /upload HTTP/1.1\r\nHost: upload.local\r\nContent-Length: " + totalTarget.ToString() +
+		"\r\n\r\n"
+	let r0 = eng.FeedStreaming(headWire.Bytes(), var pool, streamHandler, out => bytes.AppendSlice(flushed, out))
+	t.Equal(r0.consumed, headWire.Bytes().Len())
+	t.Equal(r0.requestsCompleted, 0)
+
+	let slice4k = List[U8].WithCapacity(4096)
+	var k: I64 = 0
+	for k < 4096 {
+		slice4k.Push((k & 0xFF) as U8)
+		k += 1
+	}
+	var sent: I64 = 0
+	for sent < totalTarget {
+		let r = eng.FeedStreaming(slice4k.AsSlice(), var pool, streamHandler, out => bytes.AppendSlice(flushed, out))
+		t.Equal(r.consumed, 4096)
+		sent += 4096
+	}
+	t.Equal(*streamedBytes, totalTarget)
+	t.Equal(*maxCtxBodyObserved, 0)
+	t.Equal(eng.RequestsHandled(), 1)
+	let respStr = String.FromBytes(flushed.AsSlice())
+	t.Assert(respStr.Contains("HTTP/1.1 200 OK"))
+	t.Assert(respStr.Contains("streamed=2097152"))
+
+	// 2. Mid-stream Chunked body exceeding maxBodyBytes -> immediate 413 + Connection: close!
+	var smallCfg = HttpServerConfig.Default()
+	smallCfg.limits.maxBodyBytes = 100
+	var eng2 = HttpConnEngine.New(smallCfg, "127.0.0.1:2222", false, "")
+	let resp413 = List[U8].New()
+	let chunkedOver = "POST /chunk HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n" + "40;ext=ok\r\n" +
+		"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\n" + "40\r\n" +
+		"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\n" + "0\r\n\r\n"
+	let rOver = eng2.FeedStreaming(
+		chunkedOver.Bytes(),
+		var pool,
+		(var ctx, ev) => match ev {
+			.End => ctx.Text(200, "ok")
+			_ => {}
+		},
+		out => bytes.AppendSlice(resp413, out),
+	)
+	t.Assert(rOver.shouldClose)
+	let r413Str = String.FromBytes(resp413.AsSlice())
+	t.Assert(r413Str.Contains("HTTP/1.1 413 Payload Too Large"))
+	t.Assert(r413Str.Contains("Connection: close"))
+
+	// 3. Valid chunked body with valid chunk-extension + valid trailer header
+	var eng3 = HttpConnEngine.New(cfg, "127.0.0.1:3333", false, "")
+	let trailerSeen = box ""
+	let bodySeen = box ""
+	let resp3 = List[U8].New()
+	let chunkedGood = "POST /tr HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n" + "5;name=\"v1\"\r\nHello\r\n6\r\n World\r\n0\r\nX-Checksum: abc123\r\n\r\n"
+	let r3 = eng3.Feed(
+		chunkedGood.Bytes(),
+		var pool,
+		(var ctx) => {
+			*bodySeen = ctx.BodyString()
+			*trailerSeen = ctx.Trailer("X-Checksum") ?? ""
+			ctx.Text(200, "ok")
+		},
+		out => bytes.AppendSlice(resp3, out),
+	)
+	t.Equal(r3.requestsCompleted, 1)
+	t.Equal(*bodySeen, "Hello World")
+	t.Equal(*trailerSeen, "abc123")
+}
+
+@Test
+fun TestGate2UnreadBodyDrainVsForceClosePipelined(t: ^testing.Test) {
+	var cfg = HttpServerConfig.Default()
+	cfg.limits.maxDrainBytes = 512
+	var pool = RequestCtxPool.New(4)
+
+	// Case A: Unread body (16B <= 512B) is cleanly drained so pipelined Req 2 parses with zero desync!
+	var engDrain = HttpConnEngine.New(cfg, "127.0.0.1:4444", false, "")
+	let outA = List[U8].New()
+	let pipeA = "POST /denied HTTP/1.1\r\nHost: a\r\nContent-Length: 16\r\n\r\n0123456789abcdef" + "GET /after-drain HTTP/1.1\r\nHost: a\r\n\r\n"
+	let resA = engDrain.FeedStreaming(
+		pipeA.Bytes(),
+		var pool,
+		(var ctx, ev) => match ev {
+			.Head => {
+				if ctx.Path() == "/denied" {
+					ctx.Text(401, "unauthorized")
+				}
+			}
+			.End => {
+				if ctx.Path() == "/after-drain" {
+					ctx.Text(200, "synced-ok")
+				}
+			}
+			.Chunk(_) => {}
+		},
+		out => bytes.AppendSlice(outA, out),
+	)
+	t.Equal(resA.requestsCompleted, 2)
+	t.Assert(!resA.shouldClose)
+	let outAStr = String.FromBytes(outA.AsSlice())
+	t.Assert(outAStr.Contains("HTTP/1.1 401 Unauthorized"))
+	t.Assert(outAStr.Contains("HTTP/1.1 200 OK"))
+	t.Assert(outAStr.Contains("synced-ok"))
+
+	// Case B: Unread body (1024B > 512B maxDrainBytes) forces Connection: close so Req 2 can never desync!
+	var engClose = HttpConnEngine.New(cfg, "127.0.0.1:4445", false, "")
+	let outB = List[U8].New()
+	let pipeB = "POST /denied HTTP/1.1\r\nHost: a\r\nContent-Length: 1024\r\n\r\npartial-unread-payload"
+	let resB = engClose.FeedStreaming(
+		pipeB.Bytes(),
+		var pool,
+		(var ctx, ev) => match ev {
+			.Head => ctx.Text(401, "unauthorized")
+			_ => {}
+		},
+		out => bytes.AppendSlice(outB, out),
+	)
+	t.Assert(resB.shouldClose)
+	let outBStr = String.FromBytes(outB.AsSlice())
+	t.Assert(outBStr.Contains("HTTP/1.1 401 Unauthorized"))
+	t.Assert(outBStr.Contains("Connection: close"))
+}
+
+@Test
+fun TestGate3PooledRequestCtxAdversarialZeroLeakIsolation(t: ^testing.Test) {
+	var pool = RequestCtxPool.New(2)
+	var router = RadixRouter.New()
+	_ = t.AssertOk(router.Post("/users/:id") { var ctx =>
+		ctx.SetHeader("Set-Cookie", "sid=super-secret-session")
+		ctx.SetHeader("X-Internal-Secret", "top-secret-header")
+		ctx.SetUserValue("auth_user", "alice")
+		ctx.Text(201, "created:" + (ctx.Param("id") ?? ""))
+	})
+	_ = t.AssertOk(router.Get("/health") { var ctx =>
+		t.Assert(ctx.Header("Authorization").IsNone())
+		t.Assert(ctx.Header("Cookie").IsNone())
+		t.Assert(ctx.Header("X-Api-Key").IsNone())
+		t.Assert(ctx.Cookie("session").IsNone())
+		t.Assert(ctx.Cookie("csrf").IsNone())
+		t.Assert(ctx.Query("token").IsNone())
+		t.Assert(ctx.Query("role").IsNone())
+		t.Assert(ctx.Param("id").IsNone())
+		t.Assert(ctx.UserValue("auth_user").IsNone())
+		t.Assert(ctx.RespHeader("Set-Cookie").IsNone())
+		t.Assert(ctx.RespHeader("X-Internal-Secret").IsNone())
+		t.Equal(ctx.Body().Len(), 0)
+		t.Equal(ctx.RespBody().Len(), 0)
+		t.Equal(ctx.StatusCode(), 200)
+		t.Assert(ctx.PoolGeneration() >= 1)
+		ctx.Text(200, "clean-b")
+	})
+	// Adversarial assertion: Request B MUST observe ZERO artifacts from Request A!
+
+	// 1. Direct pool reuse & zeroization audit
+	var ctxA = pool.Acquire()
+	let idA = ctxA.CtxId()
+	let reqA = "POST /users/42?token=secret-query&role=admin HTTP/1.1\r\n" + "Host: api.local\r\n" +
+		"Authorization: Bearer jwt-super-secret-token\r\n" +
+		"Cookie: session=abc999; csrf=tok123\r\n" + "X-Api-Key: secret-api-key\r\n" +
+		"Content-Length: 19\r\n\r\n"
+	let parsedA = t.AssertOk(ParseRequestHead(reqA.Bytes(), HttpLimits.Default(), var ctxA))
+	match parsedA {
+		.Complete(_, _, _) => {}
+		.Incomplete => t.Fail("expected complete head A")
+	}
+	ctxA.AppendBodyBytes(b"SENSITIVE-BODY-DATA")
+	router.Dispatch(var ctxA)
+	t.Equal(ctxA.Param("id") ?? "", "42")
+	t.Equal(ctxA.Cookie("session") ?? "", "abc999")
+	t.Equal(ctxA.Query("token") ?? "", "secret-query")
+
+	pool.Release(var ctxA)
+	let stAfterA = pool.Stats()
+	t.Equal(stAfterA.released, 1)
+	t.Assert(stAfterA.totalZeroizedBytes > 80)
+
+	// Re-acquire MUST return the exact same RequestCtx instance, completely zeroized!
+	var ctxB = pool.Acquire()
+	t.Equal(ctxB.CtxId(), idA)
+	t.Equal(ctxB.PoolGeneration(), 1)
+	t.Assert(ctxB.AuditZeroized())
+	let reqB = "GET /health HTTP/1.1\r\nHost: api.local\r\n\r\n"
+	_ = t.AssertOk(ParseRequestHead(reqB.Bytes(), HttpLimits.Default(), var ctxB))
+	router.Dispatch(var ctxB)
+	t.Equal(String.FromBytes(ctxB.RespBody()), "clean-b")
+	pool.Release(var ctxB)
+
+	// 2. End-to-end through HttpConnEngine across 2 pipelined requests on 1 pool slot
+	var eng = HttpConnEngine.New(HttpServerConfig.Default(), "127.0.0.1:5555", true, "cn=alice")
+	let wireOut = List[U8].New()
+	let combined = reqA + "SENSITIVE-BODY-DATA" + reqB
+	let step = eng.Feed(combined.Bytes(), var pool, router.AsHandler(), out => bytes.AppendSlice(wireOut, out))
+	t.Equal(step.requestsCompleted, 2)
+	let s = String.FromBytes(wireOut.AsSlice())
+	t.Assert(s.Contains("created:42"))
+	t.Assert(s.Contains("clean-b"))
+	t.Assert(pool.Stats().reused >= 2)
+}
+
+@Test
+fun TestGate4RadixRouterCoalescedBatchingAndWebSocketHandshake(t: ^testing.Test) {
+	// 1. RadixRouter static / :param / *wildcard / 405 Allow / 404 + middleware
+	var router = RadixRouter.New()
+	_ = t.AssertOk(router.Get("/api/v1/health", (var ctx) => ctx.Text(200, "static-health")))
+	_ = t.AssertOk(router.Get("/api/v1/users/me", (var ctx) => ctx.Text(200, "static-me")))
+	_ = t.AssertOk(router.Get("/api/v1/users/:id/posts/:postId") { var ctx =>
+		ctx.Text(200, (ctx.Param("id") ?? "") + ":" + (ctx.Param("postId") ?? ""))
+	})
+	_ = t.AssertOk(router.Post("/api/v1/users/:id/posts/:postId", (var ctx) => ctx.Text(201, "posted")))
+	_ = t.AssertOk(router.Get("/static/*filepath") { var ctx => ctx.Text(200, "file=" + (ctx.Param("filepath") ?? "")) })
+
+	let params = List[KeyValue].New()
+	// Static priority over :param
+	match router.Lookup(.Get, "/api/v1/users/me", params) {
+		.Matched(h) => {
+			var c = RequestCtx.New(1)
+			h(var c)
+			t.Equal(String.FromBytes(c.RespBody()), "static-me")
+		}
+		_ => t.Fail("expected static match for /api/v1/users/me")
+	}
+	// Nested :param
+	params.Clear()
+	match router.Lookup(.Get, "/api/v1/users/99/posts/777", params) {
+		.Matched(_) => {
+			t.Equal(params.Len(), 2)
+			t.Equal(params[0].key, "id")
+			t.Equal(params[0].value, "99")
+			t.Equal(params[1].key, "postId")
+			t.Equal(params[1].value, "777")
+		}
+		_ => t.Fail("expected nested param match")
+	}
+	// Wildcard catch-all
+	params.Clear()
+	match router.Lookup(.Get, "/static/js/app/main.js", params) {
+		.Matched(_) => {
+			t.Equal(params.Len(), 1)
+			t.Equal(params[0].key, "filepath")
+			t.Equal(params[0].value, "js/app/main.js")
+		}
+		_ => t.Fail("expected wildcard match")
+	}
+	// 405 Method Not Allowed with Allow header
+	params.Clear()
+	match router.Lookup(.Delete, "/api/v1/users/99/posts/777", params) {
+		.MethodNotAllowed(allow) => {
+			t.Assert(allow.Contains("GET"))
+			t.Assert(allow.Contains("POST"))
+		}
+		_ => t.Fail("expected 405 MethodNotAllowed")
+	}
+	// 404 Not Found
+	params.Clear()
+	match router.Lookup(.Get, "/unknown/path", params) {
+		.NotFound => {}
+		_ => t.Fail("expected 404 NotFound")
+	}
+
+	// 2. Gate 4 ShouldFlushNow + p=1 immediate vs p=16 single coalesced flush
+	t.Assert(ShouldFlushNow(false, 100, 10, 32_768))
+	t.Assert(ShouldFlushNow(true, 0, 10, 32_768))
+	t.Assert(!ShouldFlushNow(true, 100, 10, 32_768))
+	t.Assert(ShouldFlushNow(true, 100, 32_768, 32_768))
+
+	let cfg = HttpServerConfig.Default()
+	var pool = RequestCtxPool.New(4)
+	var eng = HttpConnEngine.New(cfg, "127.0.0.1:7000", false, "")
+	let handler: HttpHandlerFn = (var ctx) => ctx.Text(200, "ok")
+
+	// p=1 -> 1 immediate flush
+	let p1Out = List[U8].New()
+	let r1 = eng.Feed(
+		"GET /ping HTTP/1.1\r\nHost: a\r\n\r\n".Bytes(),
+		var pool,
+		handler,
+		out => bytes.AppendSlice(p1Out, out),
+	)
+	t.Equal(r1.requestsCompleted, 1)
+	t.Equal(r1.flushCount, 1)
+
+	// p=16 -> all 16 pipelined responses coalesced into 1 SINGLE flush!
+	let pipe16 = List[U8].WithCapacity(1024)
+	var pi: I64 = 0
+	for pi < 16 {
+		bytes.AppendString(pipe16, "GET /ping HTTP/1.1\r\nHost: a\r\n\r\n")
+		pi += 1
+	}
+	let p16Batches = box 0
+	let p16Out = List[U8].New()
+	let r16 = eng.Feed(pipe16.AsSlice(), var pool, handler) { out =>
+		*p16Batches = *p16Batches + 1
+		bytes.AppendSlice(p16Out, out)
+	}
+	t.Equal(r16.requestsCompleted, 16)
+	t.Equal(r16.flushCount, 1)
+	t.Equal(*p16Batches, 1)
+
+	// Partial 17th request after 2 complete requests MUST flush the 2 immediately (no stall!)
+	let partialPipe = "GET /a HTTP/1.1\r\nHost: a\r\n\r\nGET /b HTTP/1.1\r\nHost: a\r\n\r\nGET /inc"
+	let rPart = eng.Feed(partialPipe.Bytes(), var pool, handler) { _out => }
+	t.Equal(rPart.requestsCompleted, 2)
+	t.Equal(rPart.flushCount, 1)
+
+	// 3. Configurable maxKeepAliveRequests = 3 closes cleanly on 3rd request
+	var kaCfg = HttpServerConfig.Default()
+	kaCfg.maxKeepAliveRequests = 3
+	var kaEng = HttpConnEngine.New(kaCfg, "127.0.0.1:7001", false, "")
+	let kaOut = List[U8].New()
+	let kaPipe = "GET /1 HTTP/1.1\r\nHost: a\r\n\r\nGET /2 HTTP/1.1\r\nHost: a\r\n\r\nGET /3 HTTP/1.1\r\nHost: a\r\n\r\n"
+	let rKa = kaEng.Feed(kaPipe.Bytes(), var pool, handler, out => bytes.AppendSlice(kaOut, out))
+	t.Equal(rKa.requestsCompleted, 3)
+	t.Assert(rKa.shouldClose)
+	t.Assert(String.FromBytes(kaOut.AsSlice()).Contains("Connection: close"))
+
+	// 4. ChunkedResponseEncoder streaming round-trip
+	var enc = ChunkedResponseEncoder.New()
+	let chunkWire = List[U8].New()
+	let hdrs: List[HeaderEntry] = [HeaderEntry{ name: "Content-Type"; value: "text/plain" }]
+	_ = t.AssertOk(enc.EncodeHead(200, hdrs.AsSlice(), true, "smart-http/0.1", chunkWire))
+	_ = t.AssertOk(enc.EncodeChunk(b"Hello ", chunkWire))
+	_ = t.AssertOk(enc.EncodeChunk(b"Stream", chunkWire))
+	let emptyTr: List[HeaderEntry] = []
+	_ = t.AssertOk(enc.EncodeFinal(emptyTr.AsSlice(), chunkWire))
+	let chunkWireStr = String.FromBytes(chunkWire.AsSlice())
+	t.Assert(chunkWireStr.Contains("Transfer-Encoding: chunked"))
+	t.Assert(chunkWireStr.Contains("6\r\nHello \r\n6\r\nStream\r\n0\r\n\r\n"))
+
+	// 5. RFC 6455 §1.3 official WebSocket handshake test vector
+	t.Equal(ComputeWebSocketAccept("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+	var wsCtx = RequestCtx.New(7)
+	let wsReq = "GET /ws HTTP/1.1\r\nHost: chat.local\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+	_ = t.AssertOk(ParseRequestHead(wsReq.Bytes(), HttpLimits.Default(), var wsCtx))
+	let wsKey = t.AssertOk(ValidateWebSocketUpgrade(wsCtx))
+	t.Equal(wsKey, "dGhlIHNhbXBsZSBub25jZQ==")
+	let wsOut = List[U8].New()
+	_ = t.AssertOk(EncodeWebSocketUpgradeResponse(ComputeWebSocketAccept(wsKey), "chat.v1", wsOut))
+	let wsOutStr = String.FromBytes(wsOut.AsSlice())
+	t.Assert(wsOutStr.Contains("HTTP/1.1 101 Switching Protocols"))
+	t.Assert(wsOutStr.Contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="))
+	t.Assert(wsOutStr.Contains("Sec-WebSocket-Protocol: chat.v1"))
+}

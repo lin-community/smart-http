@@ -1,0 +1,443 @@
+//! Bounded streaming Content-Length & RFC 9112 §7.1 Chunked body decoder and safe unread-body drain (Gate 2).
+
+import bytes
+
+/// Incremental progress returned by `BodyDecoder.Feed`.
+pub struct BodyStep {
+	pub consumed: I64
+	pub done: Bool
+}
+
+/// Outcome of draining an unread body before reusing a pipelined keep-alive connection.
+pub enum DrainResult {
+	/// More bytes are needed to finish draining; `consumed` bytes were discarded.
+	More(I64)
+	/// Unread body completely drained cleanly; `consumed` bytes were discarded.
+	Drained(I64)
+	/// Unread body exceeded `maxDrainBytes` or failed validation; connection MUST close.
+	ForceClose
+}
+
+enum ChunkPhase {
+	SizeLine
+	Data
+	DataCrLf
+	Trailers
+	Done
+}
+
+/// Stateful Sans-IO streaming HTTP/1.1 body decoder enforcing `maxBodyBytes` without buffering.
+pub struct BodyDecoder {
+	framing: BodyFraming
+	limits: HttpLimits
+	totalBytes: I64
+	remaining: I64
+	chunkPhase: ChunkPhase
+	trailerCount: I64
+	trailerBytes: I64
+	drainedBytes: I64
+	finished: Bool
+}
+
+def BodyDecoder {
+	/// Creates a new `BodyDecoder` for `framing` enforcing `limits`.
+	pub fun New(framing: BodyFraming, limits: HttpLimits) -> BodyDecoder {
+		match framing {
+			.None => BodyDecoder{
+				framing: .None
+				limits: limits
+				totalBytes: 0
+				remaining: 0
+				chunkPhase: .Done
+				trailerCount: 0
+				trailerBytes: 0
+				drainedBytes: 0
+				finished: true
+			}
+			.ContentLength(cl) => BodyDecoder{
+				framing: .ContentLength(cl)
+				limits: limits
+				totalBytes: 0
+				remaining: cl
+				chunkPhase: if cl <= 0 { .Done } else { .Data }
+				trailerCount: 0
+				trailerBytes: 0
+				drainedBytes: 0
+				finished: cl <= 0
+			}
+			.Chunked => BodyDecoder{
+				framing: .Chunked
+				limits: limits
+				totalBytes: 0
+				remaining: 0
+				chunkPhase: .SizeLine
+				trailerCount: 0
+				trailerBytes: 0
+				drainedBytes: 0
+				finished: false
+			}
+		}
+	}
+
+	/// Returns `true` when the entire request body (including chunked trailers) has been consumed.
+	@NoGC
+	pub fun IsDone(self) -> Bool {
+		self.finished
+	}
+
+	/// Returns total decoded body payload bytes delivered so far.
+	@NoGC
+	pub fun TotalBytes(self) -> I64 {
+		self.totalBytes
+	}
+
+	/// Feeds raw wire bytes `data` into the decoder, invoking `onChunk` with zero-copy slices
+	/// directly from `data` without buffering unbounded payloads into RAM.
+	pub fun Feed(
+		var self,
+		data: Slice[U8],
+		onChunk: (Slice[U8]) -> Unit ! HttpError,
+		trailersOut: List[HeaderEntry],
+	) -> BodyStep ! HttpError {
+		if self.finished {
+			return .Ok(BodyStep{ consumed: 0; done: true })
+		}
+		match self.framing {
+			.None => {
+				self.finished = true
+				.Ok(BodyStep{ consumed: 0; done: true })
+			}
+			.ContentLength(_) => {
+				if data.Len() == 0 {
+					return .Ok(BodyStep{ consumed: 0; done: false })
+				}
+				let take = if data.Len() < self.remaining {
+					data.Len()
+				} else {
+					self.remaining
+				}
+				if self.totalBytes + take > self.limits.maxBodyBytes {
+					return .Err(HttpError.PayloadTooLarge("Content-Length body exceeds maxBodyBytes"))
+				}
+				if take > 0 {
+					try onChunk(data[0..take])
+					self.totalBytes += take
+					self.remaining -= take
+				}
+				if self.remaining == 0 {
+					self.finished = true
+				}
+				.Ok(BodyStep{ consumed: take; done: self.finished })
+			}
+			.Chunked => self.FeedChunked(data, onChunk, trailersOut)
+		}
+	}
+
+	/// Discards unread body bytes without allocating, enforcing `maxDrainBytes` so oversized
+	/// or malformed unread bodies force connection closure rather than pipelined desync.
+	pub fun DrainStep(var self, data: Slice[U8]) -> DrainResult ! HttpError {
+		if self.finished {
+			return .Ok(.Drained(0))
+		}
+		// Fast-fail if known Content-Length remaining already exceeds maxDrainBytes.
+		match self.framing {
+			.ContentLength(_) => {
+				if self.drainedBytes + self.remaining > self.limits.maxDrainBytes {
+					return .Ok(.ForceClose)
+				}
+			}
+			_ => {}
+		}
+		let overBudget = box false
+		let maxDrain = self.limits.maxDrainBytes
+		let alreadyDrained = self.drainedBytes
+		let drainedThisCall = box 0
+		let emptyTrailers = List[HeaderEntry].New()
+		let step = match self.Feed(
+			data,
+			chunk => {
+				*drainedThisCall = *drainedThisCall + chunk.Len()
+				if alreadyDrained + *drainedThisCall > maxDrain {
+					*overBudget = true
+					return .Err(HttpError.PayloadTooLarge("unread body exceeds maxDrainBytes"))
+				}
+				.Ok(.())
+			},
+			emptyTrailers,
+		) {
+			.Ok(s) => s
+			.Err(_) => return .Ok(.ForceClose)
+		}
+		self.drainedBytes += *drainedThisCall
+		if *overBudget || self.drainedBytes > maxDrain {
+			return .Ok(.ForceClose)
+		}
+		if step.done {
+			.Ok(.Drained(step.consumed))
+		} else {
+			.Ok(.More(step.consumed))
+		}
+	}
+
+	fun FeedChunked(
+		var self,
+		data: Slice[U8],
+		onChunk: (Slice[U8]) -> Unit ! HttpError,
+		trailersOut: List[HeaderEntry],
+	) -> BodyStep ! HttpError {
+		var pos: I64 = 0
+		let n = data.Len()
+		for !self.finished && pos < n {
+			match self.chunkPhase {
+				.SizeLine => {
+					let maxLineLen = 20 + self.limits.maxChunkExtBytes
+					let lineEnd = match try FindStrictCrLf(data, pos, pos + maxLineLen + 2) {
+						.Some(e) => e
+						.None => {
+							if n - pos > maxLineLen {
+								return .Err(HttpError.Smuggling("chunk-size line exceeds limit"))
+							}
+							break
+						}
+					}
+					let line = data[pos..lineEnd]
+					let chunkSize = try ParseStrictChunkSizeLine(line, self.limits.maxChunkExtBytes)
+					pos = lineEnd + 2
+					if chunkSize == 0 {
+						self.chunkPhase = .Trailers
+					} else {
+						if chunkSize > self.limits.maxBodyBytes - self.totalBytes {
+							return .Err(HttpError.PayloadTooLarge("chunked body exceeds maxBodyBytes"))
+						}
+						self.remaining = chunkSize
+						self.chunkPhase = .Data
+					}
+				}
+				.Data => {
+					let avail = n - pos
+					let take = if avail < self.remaining {
+						avail
+					} else {
+						self.remaining
+					}
+					if take > 0 {
+						try onChunk(data[pos..pos + take])
+						pos += take
+						self.totalBytes += take
+						self.remaining -= take
+					}
+					if self.remaining == 0 {
+						self.chunkPhase = .DataCrLf
+					}
+				}
+				.DataCrLf => {
+					let avail = n - pos
+					if avail < 1 {
+						break
+					}
+					if data[pos] != b'\r' {
+						return .Err(HttpError.Smuggling("chunk data not followed by CRLF"))
+					}
+					if avail < 2 {
+						break
+					}
+					if data[pos + 1] != b'\n' {
+						return .Err(HttpError.Smuggling("bare CR after chunk data"))
+					}
+					pos += 2
+					self.chunkPhase = .SizeLine
+				}
+				.Trailers => {
+					let maxScan = pos + self.limits.maxHeaderLineBytes + 2
+					let lineEnd = match try FindStrictCrLf(data, pos, maxScan) {
+						.Some(e) => e
+						.None => {
+							if n - pos > self.limits.maxHeaderLineBytes ||
+									self.trailerBytes + (n - pos) > self.limits.maxTrailerBytes {
+								return .Err(HttpError.HeadersTooLarge("chunked trailer section exceeds limit"))
+							}
+							break
+						}
+					}
+					let lineLen = lineEnd - pos
+					if lineLen == 0 {
+						pos = lineEnd + 2
+						self.chunkPhase = .Done
+						self.finished = true
+						break
+					}
+					self.trailerCount += 1
+					self.trailerBytes += lineLen + 2
+					if self.trailerCount > self.limits.maxTrailerCount ||
+							self.trailerBytes > self.limits.maxTrailerBytes {
+						return .Err(HttpError.HeadersTooLarge("chunked trailers exceed configured limits"))
+					}
+					let line = data[pos..lineEnd]
+					let hdr = try ParseStrictTrailerLine(line)
+					trailersOut.Push(hdr)
+					pos = lineEnd + 2
+				}
+				.Done => {
+					self.finished = true
+					break
+				}
+			}
+		}
+		.Ok(BodyStep{ consumed: pos; done: self.finished })
+	}
+}
+
+/// Strictly parses RFC 9112 §7.1 `chunk-size [ chunk-ext ]` (no leading whitespace/`+`/`-`, valid extensions).
+fun ParseStrictChunkSizeLine(line: Slice[U8], maxChunkExtBytes: I64) -> I64 ! HttpError {
+	let n = line.Len()
+	if n == 0 {
+		return .Err(HttpError.Smuggling("empty chunk-size line"))
+	}
+	var i: I64 = 0
+	var digits: I64 = 0
+	var size: I64 = 0
+	for i < n {
+		let b = line[i]
+		match bytes.HexNibble(b) {
+			.Some(nib) => {
+				digits += 1
+				if digits > 15 {
+					return .Err(HttpError.Smuggling("chunk-size hex integer overflow"))
+				}
+				size = (size << 4) | nib
+				i += 1
+			}
+			.None => break
+		}
+	}
+	if digits == 0 {
+		return .Err(HttpError.Smuggling("missing hex digits in chunk-size"))
+	}
+	if i == n {
+		return .Ok(size)
+	}
+	// RFC 9112 §7.1.1: optional BWS before `;`, then valid chunk-ext only!
+	let extStart = i
+	if n - extStart > maxChunkExtBytes {
+		return .Err(HttpError.Smuggling("chunk-extension exceeds maxChunkExtBytes"))
+	}
+	try ValidateChunkExtensions(line[extStart..n])
+	.Ok(size)
+}
+
+/// Strictly validates RFC 9112 §7.1.1 chunk-extensions (`*( BWS ";" BWS chunk-ext-name [ BWS "=" BWS chunk-ext-val ] )`).
+fun ValidateChunkExtensions(ext: Slice[U8]) -> Unit ! HttpError {
+	let n = ext.Len()
+	var i: I64 = 0
+	for i < n {
+		// Optional BWS before `;`
+		for i < n && (ext[i] == b' ' || ext[i] == b'\t') {
+			i += 1
+		}
+		if i == n {
+			// Trailing whitespace without `;` is a smuggling vector (e.g. `5 \r\n`).
+			return .Err(HttpError.Smuggling("trailing whitespace after chunk-size without extension"))
+		}
+		if ext[i] != b';' {
+			return .Err(HttpError.Smuggling("invalid trailing bytes in chunk-size line"))
+		}
+		i += 1
+		for i < n && (ext[i] == b' ' || ext[i] == b'\t') {
+			i += 1
+		}
+		// chunk-ext-name = 1*tchar
+		let nameStart = i
+		for i < n && IsTokenChar(ext[i]) {
+			i += 1
+		}
+		if i == nameStart {
+			return .Err(HttpError.Smuggling("empty or invalid chunk-extension name"))
+		}
+		for i < n && (ext[i] == b' ' || ext[i] == b'\t') {
+			i += 1
+		}
+		if i < n && ext[i] == b'=' {
+			i += 1
+			for i < n && (ext[i] == b' ' || ext[i] == b'\t') {
+				i += 1
+			}
+			if i >= n {
+				return .Err(HttpError.Smuggling("empty chunk-extension value after '='"))
+			}
+			if ext[i] == b'"' {
+				// quoted-string
+				i += 1
+				var closed = false
+				for i < n {
+					let c = ext[i]
+					if c == b'\\' {
+						if i + 1 >= n || !IsValidFieldValueByte(ext[i + 1]) {
+							return .Err(HttpError.Smuggling("invalid escape in chunk-extension quoted-string"))
+						}
+						i += 2
+						continue
+					}
+					if c == b'"' {
+						i += 1
+						closed = true
+						break
+					}
+					if !IsValidFieldValueByte(c) {
+						return .Err(HttpError.Smuggling("invalid byte in chunk-extension quoted-string"))
+					}
+					i += 1
+				}
+				if !closed {
+					return .Err(HttpError.Smuggling("unterminated quoted-string in chunk-extension"))
+				}
+			} else {
+				let valStart = i
+				for i < n && IsTokenChar(ext[i]) {
+					i += 1
+				}
+				if i == valStart {
+					return .Err(HttpError.Smuggling("invalid chunk-extension token value"))
+				}
+			}
+		}
+	}
+	.Ok(.())
+}
+
+/// Strictly parses a chunked trailer header line, rejecting obs-fold, whitespace before `:`, and framing headers.
+fun ParseStrictTrailerLine(line: Slice[U8]) -> HeaderEntry ! HttpError {
+	if line.Len() == 0 || line[0] == b' ' || line[0] == b'\t' {
+		return .Err(HttpError.Smuggling("obs-fold in chunked trailer"))
+	}
+	let colon = FindByteInSlice(line, b':')
+	if colon <= 0 {
+		return .Err(HttpError.Smuggling("malformed chunked trailer line"))
+	}
+	let nameSlice = line[0..colon]
+	var i: I64 = 0
+	for i < nameSlice.Len() {
+		if !IsTokenChar(nameSlice[i]) {
+			return .Err(HttpError.Smuggling("invalid character in chunked trailer name"))
+		}
+		i += 1
+	}
+	// RFC 9110 §6.5.1: forbid message-framing / routing headers in trailers!
+	if SliceEqFoldLower(nameSlice, b"content-length") ||
+			SliceEqFoldLower(nameSlice, b"transfer-encoding") ||
+			SliceEqFoldLower(nameSlice, b"host") || SliceEqFoldLower(nameSlice, b"authorization") ||
+			SliceEqFoldLower(nameSlice, b"te") || SliceEqFoldLower(nameSlice, b"trailer") {
+		return .Err(HttpError.Smuggling("forbidden framing or routing header in chunked trailer"))
+	}
+	let .(vs, ve) = TrimOwsRange(line, colon + 1, line.Len())
+	var vi = vs
+	for vi < ve {
+		if !IsValidFieldValueByte(line[vi]) {
+			return .Err(HttpError.Smuggling("invalid control byte in chunked trailer value"))
+		}
+		vi += 1
+	}
+	.Ok(HeaderEntry{
+		name: String.FromBytes(nameSlice)
+		value: String.FromBytes(line[vs..ve])
+	})
+}

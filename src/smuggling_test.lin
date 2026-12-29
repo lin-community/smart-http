@@ -1,0 +1,320 @@
+//! Gate 1: Comprehensive adversarial RFC 9112 request-smuggling & limit test matrix.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun AssertParseErrorStatus(t: ^testing.Test, raw: String, limits: HttpLimits, wantStatus: I64, label: String) {
+	var ctx = RequestCtx.New(1)
+	match ParseRequestHead(raw.Bytes(), limits, var ctx) {
+		.Ok(.Complete(_, _, _)) => t.Fail("expected rejection (" + wantStatus.ToString() + ") for: " + label)
+		.Ok(.Incomplete) => t.Fail("expected rejection (got Incomplete) for: " + label)
+		.Err(err) => {
+			if err.statusCode != wantStatus {
+				t.Fail(label + ": expected status " + wantStatus.ToString() + ", got " + err.ToString())
+			}
+		}
+	}
+}
+
+fun AssertChunkedErrorStatus(t: ^testing.Test, wire: String, limits: HttpLimits, wantStatus: I64, label: String) {
+	var dec = BodyDecoder.New(.Chunked, limits)
+	let trailers = List[HeaderEntry].New()
+	match dec.Feed(wire.Bytes(), _chunk => .Ok(.()), trailers) {
+		.Ok(_) => t.Fail("expected chunked rejection (" + wantStatus.ToString() + ") for: " + label)
+		.Err(err) => {
+			if err.statusCode != wantStatus {
+				t.Fail(label + ": expected status " + wantStatus.ToString() + ", got " + err.ToString())
+			}
+		}
+	}
+}
+
+@Test
+fun TestGate1RequestSmugglingClTeAndDuplicateClMatrix(t: ^testing.Test) {
+	let lim = HttpLimits.Default()
+
+	// 1. Conflicting Content-Length + Transfer-Encoding (CL.TE, TE.CL, CL=0+TE)
+	AssertParseErrorStatus(
+		t,
+		"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n",
+		lim,
+		400,
+		"CL + TE",
+	)
+	AssertParseErrorStatus(
+		t,
+		"POST / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n",
+		lim,
+		400,
+		"TE + CL",
+	)
+	AssertParseErrorStatus(
+		t,
+		"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n",
+		lim,
+		400,
+		"CL=0 + TE",
+	)
+
+	// 2. Duplicate Content-Length (both identical and differing, plus comma-separated)
+	AssertParseErrorStatus(
+		t,
+		"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n",
+		lim,
+		400,
+		"duplicate identical CL",
+	)
+	AssertParseErrorStatus(
+		t,
+		"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\n",
+		lim,
+		400,
+		"duplicate differing CL",
+	)
+	AssertParseErrorStatus(
+		t,
+		"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5, 5\r\n\r\n",
+		lim,
+		400,
+		"comma-separated CL",
+	)
+
+	// 3. Malformed Content-Length values
+	AssertParseErrorStatus(
+		t,
+		"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: -1\r\n\r\n",
+		lim,
+		400,
+		"negative CL",
+	)
+	AssertParseErrorStatus(
+		t,
+		"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: +5\r\n\r\n",
+		lim,
+		400,
+		"plus-signed CL",
+	)
+	AssertParseErrorStatus(
+		t,
+		"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5 0\r\n\r\n",
+		lim,
+		400,
+		"space inside CL",
+	)
+	AssertParseErrorStatus(t, "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: \r\n\r\n", lim, 400, "empty CL")
+	AssertParseErrorStatus(
+		t,
+		"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 99999999999999999999999\r\n\r\n",
+		lim,
+		400,
+		"overflow CL",
+	)
+
+	// 4. Obfuscated / stacked / HTTP-1.0 Transfer-Encoding
+	AssertParseErrorStatus(
+		t,
+		"POST / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked, chunked\r\n\r\n",
+		lim,
+		400,
+		"stacked chunked TE",
+	)
+	AssertParseErrorStatus(
+		t,
+		"POST / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: gzip, chunked\r\n\r\n",
+		lim,
+		400,
+		"multi-coding TE",
+	)
+	AssertParseErrorStatus(
+		t,
+		"POST / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: xchunked\r\n\r\n",
+		lim,
+		501,
+		"obfuscated xchunked TE",
+	)
+	AssertParseErrorStatus(
+		t,
+		"POST / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n",
+		lim,
+		400,
+		"duplicate TE headers",
+	)
+	AssertParseErrorStatus(
+		t,
+		"POST / HTTP/1.0\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n",
+		lim,
+		400,
+		"HTTP/1.0 TE forbidden",
+	)
+}
+
+@Test
+fun TestGate1BareCrLfObsFoldWhitespaceAndHostMatrix(t: ^testing.Test) {
+	let lim = HttpLimits.Default()
+
+	// Bare LF / bare CR in request-line & headers
+	AssertParseErrorStatus(t, "GET / HTTP/1.1\nHost: example.com\r\n\r\n", lim, 400, "bare LF request-line")
+	AssertParseErrorStatus(t, "GET / HTTP/1.1\rHost: example.com\r\n\r\n", lim, 400, "bare CR request-line")
+	AssertParseErrorStatus(t, "GET / HTTP/1.1\r\nHost: example.com\n\r\n", lim, 400, "bare LF header")
+	AssertParseErrorStatus(t, "GET / HTTP/1.1\r\nHost: example.com\rX-A: 1\r\n\r\n", lim, 400, "bare CR header")
+	AssertParseErrorStatus(t, "GET / HTTP/1.1\r\nHost: example.com\r\n\n", lim, 400, "bare LF terminator")
+	AssertParseErrorStatus(t, "\r\nGET / HTTP/1.1\r\nHost: example.com\r\n\r\n", lim, 400, "leading CRLF")
+	AssertParseErrorStatus(t, " GET / HTTP/1.1\r\nHost: example.com\r\n\r\n", lim, 400, "leading space")
+
+	// Obs-fold (SP and HTAB line folding)
+	AssertParseErrorStatus(t, "GET / HTTP/1.1\r\nHost: example.com\r\nX-Fold: a\r\n b\r\n\r\n", lim, 400, "obs-fold SP")
+	AssertParseErrorStatus(
+		t,
+		"GET / HTTP/1.1\r\nHost: example.com\r\nX-Fold: a\r\n\tb\r\n\r\n",
+		lim,
+		400,
+		"obs-fold HTAB",
+	)
+
+	// Whitespace before colon (RFC 9112 §5.1)
+	AssertParseErrorStatus(t, "GET / HTTP/1.1\r\nHost : example.com\r\n\r\n", lim, 400, "space before colon in Host")
+	AssertParseErrorStatus(
+		t,
+		"POST / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding\t: chunked\r\n\r\n",
+		lim,
+		400,
+		"tab before colon in TE",
+	)
+
+	// NUL / control byte in header value
+	let nulHdr = List[U8].New()
+	nulHdr.AppendSlice(b"GET / HTTP/1.1\r\nHost: example.com\r\nX-A: ab")
+	nulHdr.Push(0u8)
+	nulHdr.AppendSlice(b"cd\r\n\r\n")
+	var ctxNul = RequestCtx.New(1)
+	match ParseRequestHead(nulHdr.AsSlice(), lim, var ctxNul) {
+		.Err(e) => t.Equal(e.statusCode, 400)
+		_ => t.Fail("expected NUL byte rejection")
+	}
+
+	// Bad HTTP version, method, URI, Host
+	AssertParseErrorStatus(t, "GET / HTTP/2.0\r\nHost: example.com\r\n\r\n", lim, 505, "HTTP/2.0 unsupported")
+	AssertParseErrorStatus(t, "GET / HTTP/0.9\r\nHost: example.com\r\n\r\n", lim, 505, "HTTP/0.9 unsupported")
+	AssertParseErrorStatus(t, "GET / http/1.1\r\nHost: example.com\r\n\r\n", lim, 400, "lowercase http/1.1")
+	AssertParseErrorStatus(t, "GET  / HTTP/1.1\r\nHost: example.com\r\n\r\n", lim, 400, "double space req-line")
+	AssertParseErrorStatus(t, "G@T / HTTP/1.1\r\nHost: example.com\r\n\r\n", lim, 400, "invalid method char")
+	AssertParseErrorStatus(
+		t,
+		"GET /bad%ZZpath HTTP/1.1\r\nHost: example.com\r\n\r\n",
+		lim,
+		400,
+		"malformed percent encoding",
+	)
+	AssertParseErrorStatus(t, "GET * HTTP/1.1\r\nHost: example.com\r\n\r\n", lim, 400, "asterisk on GET")
+	AssertParseErrorStatus(t, "GET / HTTP/1.1\r\n\r\n", lim, 400, "missing Host on HTTP/1.1")
+	AssertParseErrorStatus(
+		t,
+		"GET / HTTP/1.1\r\nHost: a.example\r\nHost: b.example\r\n\r\n",
+		lim,
+		400,
+		"duplicate Host",
+	)
+	AssertParseErrorStatus(t, "GET / HTTP/1.1\r\nHost: user@evil.com\r\n\r\n", lim, 400, "userinfo @ in Host")
+	AssertParseErrorStatus(t, "GET / HTTP/1.1\r\nHost: evil.com:99999\r\n\r\n", lim, 400, "out-of-range Host port")
+	AssertParseErrorStatus(
+		t,
+		"GET http://a.example/x HTTP/1.1\r\nHost: b.example\r\n\r\n",
+		lim,
+		400,
+		"absolute URI host mismatch",
+	)
+}
+
+@Test
+fun TestGate1ChunkedSmugglingAndConfigurableLimits(t: ^testing.Test) {
+	let lim = HttpLimits{
+		maxUriBytes: 32
+		maxMethodBytes: 12
+		maxHeaderLineBytes: 48
+		maxHeaderBytes: 160
+		maxHeaderCount: 3
+		maxBodyBytes: 64
+		maxBufferedBodyBytes: 64
+		maxChunkExtBytes: 16
+		maxTrailerCount: 2
+		maxTrailerBytes: 64
+		maxDrainBytes: 64
+	}
+
+	// Chunked smuggling vectors
+	AssertChunkedErrorStatus(t, " 5\r\nhello\r\n0\r\n\r\n", lim, 400, "leading space chunk size")
+	AssertChunkedErrorStatus(t, "+5\r\nhello\r\n0\r\n\r\n", lim, 400, "plus-signed chunk size")
+	AssertChunkedErrorStatus(t, "-5\r\nhello\r\n0\r\n\r\n", lim, 400, "negative chunk size")
+	AssertChunkedErrorStatus(t, "5 \r\nhello\r\n0\r\n\r\n", lim, 400, "trailing space without chunk-ext")
+	AssertChunkedErrorStatus(t, "5;bad=\r\nhello\r\n0\r\n\r\n", lim, 400, "empty chunk-ext value")
+	AssertChunkedErrorStatus(t, "5;k=\"unterminated\r\nhello\r\n0\r\n\r\n", lim, 400, "unterminated quoted chunk-ext")
+	AssertChunkedErrorStatus(t, "5;ext=12345678901234567890\r\nhello\r\n0\r\n\r\n", lim, 400, "chunk-ext exceeds cap")
+	AssertChunkedErrorStatus(t, "5\nhello\r\n0\r\n\r\n", lim, 400, "bare LF chunk size")
+	AssertChunkedErrorStatus(t, "5\r\nhello\n0\r\n\r\n", lim, 400, "bare LF chunk data")
+	AssertChunkedErrorStatus(t, "5\r\nhelloXX0\r\n\r\n", lim, 400, "missing CRLF after chunk data")
+	AssertChunkedErrorStatus(t, "10000000000000000\r\n0\r\n\r\n", lim, 400, "chunk size hex overflow")
+	AssertChunkedErrorStatus(t, "0\r\nContent-Length: 10\r\n\r\n", lim, 400, "smuggling Content-Length in trailer")
+	AssertChunkedErrorStatus(
+		t,
+		"0\r\nTransfer-Encoding: chunked\r\n\r\n",
+		lim,
+		400,
+		"smuggling Transfer-Encoding in trailer",
+	)
+	AssertChunkedErrorStatus(t, "0\r\nHost: evil.com\r\n\r\n", lim, 400, "smuggling Host in trailer")
+	AssertChunkedErrorStatus(
+		t,
+		"0\r\nX-1: a\r\nX-2: b\r\nX-3: c\r\n\r\n",
+		lim,
+		431,
+		"trailer count exceeds maxTrailerCount",
+	)
+
+	// Configurable limits: 414, 431 (line, count, total, pre-delimiter slowloris), 413
+	AssertParseErrorStatus(
+		t,
+		"GET /abcdefghijklmnopqrstuvwxyz0123456789 HTTP/1.1\r\nHost: a\r\n\r\n",
+		lim,
+		414,
+		"URI exceeds maxUriBytes -> 414",
+	)
+	AssertParseErrorStatus(
+		t,
+		"GET /ok HTTP/1.1\r\nHost: a\r\nX-Long: 12345678901234567890123456789012345678901234567890\r\n\r\n",
+		lim,
+		431,
+		"header line exceeds maxHeaderLineBytes -> 431",
+	)
+	AssertParseErrorStatus(
+		t,
+		"GET /ok HTTP/1.1\r\nHost: a\r\nX-1: 1\r\nX-2: 2\r\nX-3: 3\r\n\r\n",
+		lim,
+		431,
+		"header count exceeds maxHeaderCount -> 431",
+	)
+	// Pre-delimiter slowloris header bomb (NO \r\n\r\n yet, exceeds maxHeaderBytes!)
+	AssertParseErrorStatus(
+		t,
+		"GET /ok HTTP/1.1\r\nHost: a\r\nX-A: 12345678901234567890\r\nX-B: 12345678901234567890\r\nX-C: 12345678901234567890\r\nX-D: 123456789012345678901234567890",
+		lim,
+		431,
+		"pre-delimiter total header bytes -> 431",
+	)
+	AssertParseErrorStatus(
+		t,
+		"POST /ok HTTP/1.1\r\nHost: a\r\nContent-Length: 65\r\n\r\n",
+		lim,
+		413,
+		"CL exceeds maxBodyBytes -> 413",
+	)
+
+	// Outbound response-splitting CRLF injection guard
+	var ctx = RequestCtx.New(9)
+	ctx.SetHeader("X-Evil", "ok\r\nSet-Cookie: hacked=1")
+	let out = List[U8].New()
+	match EncodeResponse(ctx, "smart-http/0.1", out) {
+		.Err(e) => t.Equal(e.kind, .SmugglingRejected)
+		.Ok(_) => t.Fail("expected outbound CRLF header injection rejection")
+	}
+}
