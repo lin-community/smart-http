@@ -1,10 +1,10 @@
 //! Zero-alloc compressed Radix Tree HTTP router (static / `:param` / `*wildcard` / method dispatch).
 
 /// Handler closure invoked for matched HTTP requests.
-pub type HttpHandlerFn = (var RequestCtx) -> Unit
+pub alias HttpHandlerFn = (var RequestCtx) -> Unit
 
 /// Middleware wrapper around an `HttpHandlerFn`.
-pub type HttpMiddleware = (HttpHandlerFn) -> HttpHandlerFn
+pub alias HttpMiddleware = (HttpHandlerFn) -> HttpHandlerFn
 
 /// Result of looking up `(method, path)` in a `RadixRouter`.
 pub enum RouteMatch {

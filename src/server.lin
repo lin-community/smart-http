@@ -25,13 +25,13 @@ pub enum HttpWireEvent {
 ///
 /// The callback should write any `101 Switching Protocols` response via `session.WriteFlush` (or let
 /// `ctx` response flush first) and call `sw.Switch(nextProtocol)`. Returning `true` commits the upgrade.
-pub type UpgradeCallback = (smart_socket.Session, var RequestCtx, smart_socket.SwitchableProtocol[HttpWireEvent]) -> Bool
+pub alias UpgradeCallback = (smart_socket.Session, var RequestCtx, smart_socket.SwitchableProtocol[HttpWireEvent]) -> Bool
 
 /// Callback invoked when a handler requests raw `Session.Hijack()` connection handoff.
-pub type HijackCallback = (smart_socket.Session, var RequestCtx, smart_socket.HijackedConn) -> Unit
+pub alias HijackCallback = (smart_socket.Session, var RequestCtx, smart_socket.HijackedConn) -> Unit
 
 /// Callback invoked for frames decoded after a `SwitchableProtocol` upgrade.
-pub type UpgradedFrameCallback = (smart_socket.Session, List[U8]) -> Unit
+pub alias UpgradedFrameCallback = (smart_socket.Session, List[U8]) -> Unit
 
 enum ConnPhase {
 	ReadingHead
@@ -97,7 +97,7 @@ struct ServerOps {
 	monitor: () -> smart_socket.MonitorSnapshot
 }
 
-type TransportFactory = (Mutex[Map[String, TlsHandshakeMeta]]) -> (net.TcpStream) -> smart_socket.CustomTransport ! smart_socket.SocketError
+alias TransportFactory = (Mutex[Map[String, TlsHandshakeMeta]]) -> (net.TcpStream) -> smart_socket.CustomTransport ! smart_socket.SocketError
 
 /// High-performance Pure-Lin HTTP/1.1 server built directly on `smart-socket`, `tls`, and `tlcp`.
 pub struct SmartHttpServer {

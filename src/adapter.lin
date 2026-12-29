@@ -24,7 +24,7 @@ pub enum StreamBodyEvent {
 }
 
 /// Streaming request handler invoked incrementally as bounded body chunks arrive (Gate 2).
-pub type StreamBodyHandlerFn = (var RequestCtx, StreamBodyEvent) -> Unit
+pub alias StreamBodyHandlerFn = (var RequestCtx, StreamBodyEvent) -> Unit
 
 /// Server adapter trait exported for upper-layer frameworks (`tram`, `lin-edge`, etc.).
 pub trait HttpServerAdapter {
