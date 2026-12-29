@@ -375,3 +375,50 @@ fun TestGate4RadixRouterCoalescedBatchingAndWebSocketHandshake(t: ^testing.Test)
 	t.Assert(wsOutStr.Contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="))
 	t.Assert(wsOutStr.Contains("Sec-WebSocket-Protocol: chat.v1"))
 }
+
+@Test
+fun TestParser256ByteLutBitExactAndStaticByteTreeOverwrite(t: ^testing.Test) {
+	// 1. Exhaustive 0..255 bit-exact verification of TOKEN_CHAR_LUT and FIELD_VAL_LUT
+	var v: I64 = 0
+	for v < 256 {
+		let b = v as U8
+		let expectedTok = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') ||
+			b == b'!' || b == b'#' || b == b'$' || b == b'%' || b == b'&' || b == b'\'' ||
+			b == b'*' || b == b'+' || b == b'-' || b == b'.' || b == b'^' || b == b'_' ||
+			b == b'`' || b == b'|' || b == b'~'
+		t.Equal(IsTokenChar(b), expectedTok)
+
+		let expectedFv = b == b'\t' || (b >= 0x20u8 && b <= 0x7Eu8) || b >= 0x80u8
+		t.Equal(IsValidFieldValueByte(b), expectedFv)
+		v += 1
+	}
+
+	// 2. Frozen static ByteTree route table hit, overwrite rebuild, and :param fallback
+	var router = RadixRouter.New()
+	_ = t.AssertOk(router.Get("/ping", (var ctx) => ctx.Text(200, "v1")))
+	_ = t.AssertOk(router.Get("/users/:id", (var ctx) => ctx.Text(200, "param:" + (ctx.Param("id") ?? ""))))
+	_ = t.AssertOk(router.Get("/users/me", (var ctx) => ctx.Text(200, "static-me")))
+
+	var c1 = RequestCtx.New(1)
+	c1.SetRequestLine(.Get, "/ping", "/ping", "", .Http11)
+	router.Dispatch(var c1)
+	t.Equal(String.FromBytes(c1.RespBody()), "v1")
+
+	// Overwriting an existing static route rebuilds the frozen static table cleanly.
+	_ = t.AssertOk(router.Get("/ping", (var ctx) => ctx.Text(200, "v2")))
+	var c2 = RequestCtx.New(2)
+	c2.SetRequestLine(.Get, "/ping", "/ping", "", .Http11)
+	router.Dispatch(var c2)
+	t.Equal(String.FromBytes(c2.RespBody()), "v2")
+
+	// Static priority over :param + fallback to :param
+	var c3 = RequestCtx.New(3)
+	c3.SetRequestLine(.Get, "/users/me", "/users/me", "", .Http11)
+	router.Dispatch(var c3)
+	t.Equal(String.FromBytes(c3.RespBody()), "static-me")
+
+	var c4 = RequestCtx.New(4)
+	c4.SetRequestLine(.Get, "/users/42", "/users/42", "", .Http11)
+	router.Dispatch(var c4)
+	t.Equal(String.FromBytes(c4.RespBody()), "param:42")
+}

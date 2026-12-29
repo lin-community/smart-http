@@ -1,0 +1,60 @@
+//! Frozen `@NoGC` `smart_socket.ByteTree[I64]` exact static route table (active on network targets).
+
+@file:When(BuildTarget.HAS_NET)
+
+import smart_socket
+
+struct StaticRouteEntry {
+	pattern: String
+	handler: HttpHandlerFn
+}
+
+/// Exact static path fast table backed by a frozen `@NoGC` `smart_socket.ByteTree[I64]`.
+struct StaticRouteTable {
+	entries: List[StaticRouteEntry]
+	tree: smart_socket.ByteTree[I64]
+}
+
+def StaticRouteTable {
+	fun New() -> StaticRouteTable {
+		let t = smart_socket.ByteTree[I64].New()
+		t.Freeze()
+		StaticRouteTable{ entries: List[StaticRouteEntry].New(); tree: t }
+	}
+
+	/// Inserts or replaces an exact static route and rebuilds the frozen `@NoGC` lookup table.
+	fun Put(var self, pattern: String, handler: HttpHandlerFn) {
+		var replaced = false
+		var i: I64 = 0
+		for i < self.entries.Len() {
+			if self.entries[i].pattern == pattern {
+				self.entries.Set(i, StaticRouteEntry{ pattern: pattern; handler: handler })
+				replaced = true
+				break
+			}
+			i += 1
+		}
+		if !replaced {
+			self.entries.Push(StaticRouteEntry{ pattern: pattern; handler: handler })
+		}
+		let t = smart_socket.ByteTree[I64].New()
+		var k: I64 = 0
+		for k < self.entries.Len() {
+			_ = t.InsertString(self.entries[k].pattern, k)
+			k += 1
+		}
+		t.Freeze()
+		self.tree = t
+	}
+
+	/// Looks up an exact static path in O(len) with `0 B/op`, `0 allocs/op` (lock-free after registration).
+	fun Match(self, pathBytes: Slice[U8]) -> ?HttpHandlerFn {
+		if self.entries.Len() == 0 {
+			return .None
+		}
+		match self.tree.Match(pathBytes) {
+			.Some(idx) => .Some(self.entries[idx].handler)
+			.None => .None
+		}
+	}
+}

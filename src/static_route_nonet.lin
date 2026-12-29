@@ -1,0 +1,22 @@
+//! Non-network target (`wasm32-wasi`) fallback stub for `StaticRouteTable` (falls through to `MethodTree`).
+
+@file:When(!BuildTarget.HAS_NET)
+
+struct StaticRouteTable {
+	count: I64
+}
+
+def StaticRouteTable {
+	fun New() -> StaticRouteTable {
+		StaticRouteTable{ count: 0 }
+	}
+
+	fun Put(var self, _pattern: String, _handler: HttpHandlerFn) {
+		self.count += 1
+	}
+
+	fun Match(self, _pathBytes: Slice[U8]) -> ?HttpHandlerFn {
+		_ = self.count
+		.None
+	}
+}

@@ -33,6 +33,20 @@ struct RadixNode {
 struct MethodTree {
 	methodName: String
 	nodes: List[RadixNode]
+	staticTable: StaticRouteTable
+}
+
+fun IsStaticRoutePattern(pattern: String) -> Bool {
+	let pat = pattern.Bytes()
+	var i: I64 = 0
+	for i < pat.Len() {
+		let b = pat[i]
+		if b == b':' || b == b'*' {
+			return false
+		}
+		i += 1
+	}
+	true
 }
 
 def MethodTree {
@@ -47,7 +61,11 @@ def MethodTree {
 			paramChild: -1
 			wildcardChild: -1
 		})
-		MethodTree{ methodName: methodName; nodes: nodes }
+		MethodTree{
+			methodName: methodName
+			nodes: nodes
+			staticTable: StaticRouteTable.New()
+		}
 	}
 
 	fun AddRoute(var self, pattern: String, handler: HttpHandlerFn) -> Unit ! HttpError {
@@ -152,6 +170,9 @@ def MethodTree {
 		var leaf = self.nodes[cur]
 		leaf.handler = .Some(handler)
 		self.nodes.Set(cur, leaf)
+		if IsStaticRoutePattern(pattern) {
+			self.staticTable.Put(pattern, handler)
+		}
 		.Ok(.())
 	}
 
@@ -263,6 +284,12 @@ def MethodTree {
 		let n = pathBytes.Len()
 		if n == 0 || pathBytes[0] != b'/' {
 			return .None
+		}
+		// O(len) frozen ByteTree exact static route fast path (0 B/op, 0 allocs/op);
+		// misses fall through transparently to the compressed Radix tree (:param / *wildcard).
+		match self.staticTable.Match(pathBytes) {
+			.Some(h) => return .Some(h)
+			.None => {}
 		}
 		self.MatchFrom(0, pathBytes, 0, paramsOut, recordParams)
 	}

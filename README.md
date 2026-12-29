@@ -2,16 +2,17 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Pure-Lin high-performance HTTP/1.1 server built directly on [`smart-socket`](https://github.com/lin-community/smart-socket) (`0.2.5+` fiber-local direct-write mode & lock-free `WithSessionFactory`), optional community [`tls`](https://github.com/lin-community/tls) (`with-tls`, RFC 8446 TLS 1.3 & mTLS), optional [`tlcp`](https://github.com/lin-community/tlcp) (`with-tlcp`, GM/T 0024-2014 SM2 dual-certificate HTTPS), and [`bytes`](https://github.com/lin-community/bytes) — with **zero rewritten TCP/TLS framing**.
+Pure-Lin high-performance HTTP/1.1 server built directly on [`smart-socket`](https://github.com/lin-community/smart-socket) (`0.2.6+` fiber-local direct-write mode, 64-shard `MonitorCounters`, lock-free `WithSessionFactory`, and frozen `@NoGC ByteTree`), with opt-in community [`tls`](https://github.com/lin-community/tls) (`with-tls`, RFC 8446 TLS 1.3 & mTLS), opt-in [`tlcp`](https://github.com/lin-community/tlcp) (`with-tlcp`, GM/T 0024-2014 SM2 dual-certificate HTTPS), and [`bytes`](https://github.com/lin-community/bytes) — with **zero rewritten TCP/TLS framing**.
 
 ## Features & Hard Security Gates
 
-- **Direct `smart-socket` + Optional `with-tls` / `with-tlcp` Integration**:
-  - Single-fiber per-connection direct-write architecture (`ServerOptions.directWrite = true`, `WithSessionFactory`) eliminating writer-coroutine channel hops, global connection-map mutexes, and per-request heap allocations on the HTTP/1.1 hot path.
-  - Pluggable `CustomTransport` adapters for community `tls` (`>=0.5.2`, feature `"with-tls"`: TLS 1.3, X25519MLKEM768 hybrid, fail-closed mTLS exposing `ctx.PeerSubject()`) and optional `tlcp` (`>=0.1.5`, feature `"with-tlcp"`: SM2 dual-cert signing + encryption). Both features are enabled by default in `0.1.x` for backwards compatibility; plaintext-only builds can pass `features = []` on the dependency edge to omit TLS/TLCP crates (slim `6.0 MiB` plaintext binary vs `7.9 MiB` Go `net/http`).
-  - Clean Sans-IO core (`errors.lin`, `ctx.lin`, `parser.lin`, `body.lin`, `router.lin`, `response.lin`, `adapter.lin`) compiles cleanly on `wasm32-wasi`, `x86_64-linux`, `x86_64-windows`, and native targets; networking lives under `@file:When(BuildTarget.HAS_NET)`.
+- **Lean Plaintext Default (`default = []`) + Opt-In `with-tls` / `with-tlcp` (`0.2.0`)**:
+  - `smart-http 0.2.0` ships with `[features] default = []` so plaintext HTTP/1.1 services pull zero TLS/TLCP/GM/PQC/ASN.1 crypto crates (`6.0 MiB` native binary vs `7.9 MiB` Go `net/http`).
+  - Enable TLS 1.3 / mTLS (`features = ["with-tls"]`: RFC 8446 TLS 1.3, X25519MLKEM768 hybrid, fail-closed mTLS exposing `ctx.PeerSubject()`) or GM/T 0024-2014 SM2 dual-cert HTTPS (`features = ["with-tls", "with-tlcp"]`) explicitly when needed.
+  - Single-fiber per-connection direct-write architecture (`ServerOptions.directWrite = true`, `WithSessionFactory`, 64-shard `MonitorCounters`) eliminating writer-coroutine channel hops, global connection-map mutexes, and per-request heap allocations on the HTTP/1.1 hot path.
+  - Clean Sans-IO core (`errors.lin`, `ctx.lin`, `parser.lin`, `body.lin`, `router.lin`, `response.lin`, `adapter.lin`) compiles with zero warnings on `wasm32-wasi`, `x86_64-linux`, `x86_64-windows`, and native targets; networking lives under `@file:When(BuildTarget.HAS_NET)`.
 - **Gate 1 — Strict RFC 9112 Request-Smuggling Defense**:
-  - 128-bit SIMD (`core.simd.U8x16`) CRLF/NUL scanning and single-pass span-backed header validation (`0 B/op`, `0 allocs/op`).
+  - 128-bit SIMD (`core.simd.U8x16`) CRLF/NUL scanning, 256-byte `const` LUT token/field-value validation, and single-pass span-backed header parsing (`1.0 µs`, `145.3 MB/s`, `0 B/op`, `0 allocs/op`).
   - Rejects conflicting `Content-Length` + `Transfer-Encoding`, all duplicate or comma-separated `Content-Length` headers, signed/non-digit/overflow `Content-Length`, bare CR/LF, obs-fold, whitespace before `:`, NUL/control characters, invalid/obfuscated/HTTP-1.0 `Transfer-Encoding`, bad HTTP version (`505` / `400`), malformed URI/method/Host, malformed chunk-size/extensions, and forbidden framing trailers (`Content-Length`/`Transfer-Encoding`/`Host`).
   - Enforces configurable `HttpLimits` (`maxUriBytes` → `414`, `maxHeaderLineBytes`/`maxHeaderCount`/`maxHeaderBytes` including pre-delimiter slowloris → `431`, `maxBodyBytes` → `413`) and outbound CRLF response-splitting protection.
 - **Gate 2 — Streaming Large Body Bounds**:
@@ -19,29 +20,26 @@ Pure-Lin high-performance HTTP/1.1 server built directly on [`smart-socket`](htt
   - Enforces `maxBodyBytes` mid-stream (`413 Payload Too Large` + `Connection: close`), and safely drains bounded unread bodies (`<= maxDrainBytes`) or forces closure on oversized unread bodies so pipelined keep-alive connections never desync.
 - **Gate 3 — Pooled `RequestCtx` Zero-Leak Isolation**:
   - Reusable per-connection & pooled `RequestCtx` guarantees full slot overwrite and explicit `0u8` zeroization (`ZeroizeBytes`) of request body, response body, and sensitive auth/cookie/header buffers before every reuse, while avoiding needless memset on untouched empty buffers.
-- **Gate 4 — Zero-Delay Flush, Coalesced Pipelined Batching, Zero-Copy I/O & Zero-Alloc Routing**:
+- **Gate 4 — Zero-Delay Flush, Coalesced Pipelined Batching, Zero-Copy I/O & Frozen `ByteTree` Routing**:
   - Unlimited default keep-alive (`maxKeepAliveRequests = 0`, configurable).
-  - Compressed per-method `RadixRouter` supporting zero-alloc byte-slice static lookup (`0 B/op`, `0 allocs/op`), `:param`, `*wildcard`, and automatic `405 Method Not Allowed` with `Allow` header.
+  - Per-method `RadixRouter` combining a frozen `@NoGC smart_socket.ByteTree[I64]` exact static route table (`111.8 ns`, `0 B/op`, `0 allocs/op`) with a full compressed Radix Tree fallback for `:param`, `*wildcard`, and automatic `405 Method Not Allowed` with `Allow` header.
   - Immediate flush when `!keepAlive || bufferedInput == 0 || outBuf >= flushThreshold` (zero extra latency on `p=1`, single coalesced write batch on `p=16`).
   - Zero-copy vectored writes (`FlushOutVectored` / `TcpStream.WriteAllVectored`) for `>= 4 KiB` bodies, kernel zero-copy `ctx.SendFile` / `ctx.SendFileRange` (with bounded chunked TLS/TLCP/WASI fallback), `SharedBytes` static response fast path, seamless `SwitchableProtocol` upgrades (RFC 6455 WebSocket validation + `ComputeWebSocketAccept` with sticky-packet preservation), raw `Session.Hijack()`, and `HttpHandler` / `HttpServerAdapter` traits powering `arbor` and `edge`.
 
 ## Installation
 
-Requires Lin `>=0.22.0-rc.1`. Add `smart-http` to `lin.toml`:
+Requires Lin `>=0.22.0-rc.1`. In `0.2.0`, `[features] default = []` (plaintext HTTP/1.1 with zero TLS/TLCP bloat):
 
 ```toml
 [dependencies]
-smart_http = { pkg = "lin-community/smart-http", version = "^0.1.4" }
-```
+# Plaintext HTTP/1.1 (default = [], lean 6.0 MiB binary)
+smart_http = { pkg = "lin-community/smart-http", version = "^0.2.0" }
 
-Optional feature selection (in `0.1.x`, `default = ["with-tls", "with-tlcp"]`):
+# Opt-in TLS 1.3 / mTLS
+smart_http = { pkg = "lin-community/smart-http", version = "^0.2.0", features = ["with-tls"] }
 
-```toml
-# Plaintext HTTP/1.1 only (slim binary, omits tls/tlcp/gm/pqc/asn1 crates)
-smart_http = { pkg = "lin-community/smart-http", version = "^0.1.4", features = [] }
-
-# TLS 1.3 / mTLS only (without GM/T 0024 TLCP)
-smart_http = { pkg = "lin-community/smart-http", version = "^0.1.4", features = ["with-tls"] }
+# Opt-in TLS 1.3 / mTLS + GM/T 0024-2014 SM2 TLCP
+smart_http = { pkg = "lin-community/smart-http", version = "^0.2.0", features = ["with-tls", "with-tlcp"] }
 ```
 
 ## Quick Start
@@ -62,7 +60,7 @@ pub fun Main() {
 }
 ```
 
-### TLS 1.3 / mTLS & Optional TLCP
+### Opt-In TLS 1.3 / mTLS (`features = ["with-tls"]`) & TLCP (`features = ["with-tlcp"]`)
 
 ```lin
 import smart_http
@@ -86,20 +84,20 @@ pub fun ServeHttps(router: smart_http.RadixRouter) {
 
 ### 1. Live HTTP/1.1 Concurrency Ladder vs Go `1.27.5` (`net/http`)
 
-Apple M6 (12 cores, 32 GiB, macOS arm64), `Lin 0.22.0-rc.1 --opt speed` vs `Go 1.27.5`, loopback `GET /ping` (`p=1` Keep-Alive, `2s` paced-connect warmup + `5s` timed, `0` errors / `0` reconnects across every cell; plaintext binary `6.0 MiB` vs Go `7.9 MiB`). Full reproduction and raw data in [benchmarks/README.md](benchmarks/README.md) and [benchmarks/results/concurrency_go1275_vs_smarthttp.md](benchmarks/results/concurrency_go1275_vs_smarthttp.md).
+Apple M6 (12 cores, 32 GiB, macOS arm64), `Lin 0.22.0-rc.1 --opt speed` vs `Go 1.27.5`, loopback `GET /ping` (`p=1` Keep-Alive, `2s` paced-connect warmup + `5s` timed, **0 errors / 0 reconnects** across every cell; default plaintext binary **`6.0 MiB`** vs Go **`7.9 MiB`**). Full reproduction and raw data in [benchmarks/README.md](benchmarks/README.md) and [benchmarks/results/concurrency_go1275_vs_smarthttp.md](benchmarks/results/concurrency_go1275_vs_smarthttp.md).
 
-| Concurrency | Go 1.27.5 RPS | `smart-http` Default RPS | `smart-http` 256MB (`LIN_MEMLIMIT=256MiB`) RPS | `smart-http` Best / Go | p99 (Go vs `smart-http` Best) |
+| Concurrency | Go 1.27.5 RPS | `smart-http 0.2.0` Default RPS | `smart-http 0.2.0` 256MB (`LIN_MEMLIMIT=256MiB`) RPS | `smart-http` Best / Go | p99 (Go vs `smart-http` Best) |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 49,471.8 (RSS 17.6 MiB) | 53,288.9 (RSS 4.5 MiB) | **55,322.3** (RSS 4.7 MiB) | **1.12×** | 35 µs vs **34 µs** (default 41 µs) |
-| 16 | 164,227.5 (RSS 20.3 MiB) | 172,653.6 (RSS 6.4 MiB) | **180,554.4** (RSS 6.2 MiB) | **1.10×** | 205 µs vs **165 µs** (default 179 µs) |
-| 128 | 172,958.5 (RSS 22.6 MiB) | **192,046.0** (RSS 11.5 MiB) | 182,598.0 (RSS 11.4 MiB) | **1.11×** | 1,430 µs vs **858 µs** (256MB 996 µs) |
-| 512 | 174,086.3 (RSS 34.8 MiB) | **182,771.7** (RSS 27.6 MiB) | 176,447.0 (RSS 27.5 MiB) | **1.05×** | 4,164 µs vs **3,828 µs** (256MB 4,094 µs) |
-| 1024 | 163,825.8 (RSS 49.2 MiB) | 174,697.6 (RSS 50.1 MiB) | **178,259.2** (RSS 49.7 MiB) | **1.09×** | 8,608 µs vs **7,162 µs** (default 7,864 µs) |
+| 1 | 41,841.9 (RSS 17.5 MiB) | **54,079.7** (RSS 4.8 MiB) | 36,618.7 (RSS 4.6 MiB) | **1.29×** | 59 µs vs **39 µs** |
+| 16 | 151,853.6 (RSS 20.6 MiB) | **182,765.8** (RSS 6.4 MiB) | 177,573.2 (RSS 6.7 MiB) | **1.20×** | 240 µs vs **157 µs** (256MB 166 µs) |
+| 128 | 153,320.6 (RSS 23.7 MiB) | 164,952.4 (RSS 11.7 MiB) | **190,592.4** (RSS 11.4 MiB) | **1.24×** | 1,590 µs vs **913 µs** (default 1,017 µs) |
+| 512 | 179,523.0 (RSS 34.0 MiB) | **193,339.5** (RSS 27.2 MiB) | 189,494.9 (RSS 27.4 MiB) | **1.08×** | 4,018 µs vs **3,223 µs** (256MB 3,494 µs) |
+| 1024 | 176,804.2 (RSS 49.1 MiB) | **187,688.6** (RSS 48.4 MiB) | 178,342.3 (RSS 48.2 MiB) | **1.06×** | 7,442 µs vs **6,367 µs** (256MB 7,965 µs) |
 
 **Pipelined Peak (`t=4, c=64, p=16`, `0` errors / `0` reconnects)**:
-- `smart-http 0.1.4` default: **2,276,556.1 RPS** (`p50 412 µs`, `p99 1,297 µs`, peak RSS **9.1 MiB**) — **5.74× Go `net/http`** (`396,336.8 RPS`, `p50 2,525 µs`, `p99 3,542 µs`, RSS `22.1 MiB`)
-- `smart-http 0.1.4` `LIN_MEMLIMIT=256MiB`: **2,195,898.0 RPS** (`p50 427 µs`, `p99 1,276 µs`, peak RSS **9.0 MiB**)
-- `lin std.http` (`MAX_KA=1e9`) reference: `1,256,329.3 RPS` (`p=16`, RSS `21.4 MiB`); `181,443.3 RPS` (`c=64, p=1`, RSS `16.1 MiB`)
+- `smart-http 0.2.0` default: **2,457,873.6 RPS** (`p50 392 µs`, `p99 1,023 µs`, peak RSS **9.1 MiB**) — **6.07× Go `net/http`** (`405,114.6 RPS`, `p50 2,483 µs`, `p99 3,245 µs`, RSS `21.3 MiB`)
+- `smart-http 0.2.0` `LIN_MEMLIMIT=256MiB`: **2,408,520.1 RPS** (`p50 395 µs`, `p99 1,090 µs`, peak RSS **9.2 MiB**)
+- `lin std.http` (`MAX_KA=1e9`) reference: `1,268,387.4 RPS` (`p=16`, RSS `19.9 MiB`); `180,854.7 RPS` (`c=64, p=1`, RSS `16.0 MiB`)
 
 ### 2. Sans-IO Core Micro-Benchmarks
 
@@ -107,11 +105,11 @@ Measured with `lin bench 0.22.0-rc.1` (`aarch64-macos`, `--samples 3 --time 150m
 
 | Benchmark | Median | Throughput | B/op | allocs/op |
 |---|---:|---:|---:|---:|
-| `BenchParseRequestHead` | **1.1 µs** | **130.8 MB/s** | **0 B** | **0** |
-| `BenchRadixRouterStaticLookup` | **247.4 ns** | — | **0 B** | **0** |
-| `BenchRadixRouterParamLookup` | **566.5 ns** | — | 30 B | 2 |
-| `BenchRequestCtxResetAndZeroize` | **349.4 ns** | — | **0 B** | **0** |
-| `BenchPipelined16CoalescedBatch` | **23.7 µs** | **20.0 MB/s** | **0 B** | **0** |
+| `BenchParseRequestHead` | **1.0 µs** | **145.3 MB/s** | **0 B** | **0** |
+| `BenchRadixRouterStaticLookup` | **111.8 ns** | — | **0 B** | **0** |
+| `BenchRadixRouterParamLookup` | **627.7 ns** | — | 31 B | 2 |
+| `BenchRequestCtxResetAndZeroize` | **370.9 ns** | — | **0 B** | **0** |
+| `BenchPipelined16CoalescedBatch` | **24.9 µs** | **19.0 MB/s** | **0 B** | **0** |
 
 ## License
 

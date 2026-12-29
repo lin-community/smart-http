@@ -8,7 +8,7 @@ Portable, reproducible HTTP/1.1 loopback benchmark suite comparing `smart-http`,
 
 ```bash
 # 1. Concurrency ladder (c = 1, 16, 128, 512, 1024, p=1 Keep-Alive + c=64 p=16 peak)
-#    Go 1.27.5 net/http vs smart-http 0.1.4 (default & LIN_MEMLIMIT=256MiB)
+#    Go 1.27.5 net/http vs smart-http 0.2.0 (default = [] plaintext & LIN_MEMLIMIT=256MiB)
 ./benchmarks/run_concurrency_bench.sh
 
 # 2. Legacy transport/framework matrix (1s warmup + 3x2s per profile)
@@ -23,7 +23,7 @@ Notes:
 - All compiled binaries, logs, and raw CSV outputs go into `benchmarks/.bench-out/` (gitignored).
 - All spawned server PIDs and RSS samplers are cleaned up automatically on `EXIT`/`INT`/`TERM`.
 - `bench_http.c` and `c_http_server.c` use `kqueue` (macOS / BSD). `bench_http.c` supports `-w <warmup_s>` paced connection waves (`16` sockets/wave per thread) and resets all counters/histograms after warmup so `c=1024` stays at `0 errors / 0 reconnects`.
-- `lin_smart_http/lin.toml` points directly to this checkout (`path = "../..", features = []`) so the plaintext HTTP/1.1 benchmark compiles without optional `tls`/`tlcp` crypto crates (`6.0 MiB` vs Go `7.9 MiB`).
+- In `smart-http 0.2.0`, `[features] default = []` omits optional `tls`/`tlcp` crypto crates automatically, so `lin_smart_http/lin.toml` simply points to `path = "../.."` (`6.0 MiB` binary vs Go `7.9 MiB`).
 
 ## Layout
 
@@ -35,41 +35,41 @@ Notes:
 | `c_http_server.c` | Raw C `kqueue` HTTP/1.1 keep-alive baseline server |
 | `go_http/go_std_http.go` | Go standard library `net/http` baseline server |
 | `go_http/go_raw_http.go` | Go raw TCP (`net`) pipelined HTTP/1.1 baseline server |
-| `lin_smart_http/` | Lin `smart-http` `SmartHttpServer` + `RadixRouter` server (`/ping`, `features = []`) |
+| `lin_smart_http/` | Lin `smart-http` `SmartHttpServer` + `RadixRouter` server (`/ping`, default plaintext) |
 | `lin_std_http/` | Lin `std.http` server (`MAX_KA` configurable) |
 | `lin_ss_http/` | Lin `smart-socket` raw HTTP/1.1 batch decoder server (`SharedBytes` zero-copy responses) |
 | `lin_net_http/` | Lin `std.net` raw TCP pipelined HTTP/1.1 server |
-| `results/concurrency_go1275_vs_smarthttp.md` | Verified `smart-http 0.1.4` vs `Go 1.27.5` concurrency-ladder report (`Lin 0.22.0-rc.1`) |
+| `results/concurrency_go1275_vs_smarthttp.md` | Verified `smart-http 0.2.0` vs `Go 1.27.5` concurrency-ladder report (`Lin 0.22.0-rc.1`) |
 | `results/http-rps-baseline-m6.csv` | Historical raw transport baseline measurements |
 | `results/stage3a-v03-m6.csv` | Historical `smart-http` / `arbor` (`tram`) / `edge` v0.3 measurements |
 
-## Verified Results (`smart-http 0.1.4`, `Lin 0.22.0-rc.1`, Apple M6)
+## Verified Results (`smart-http 0.2.0`, `Lin 0.22.0-rc.1`, Apple M6)
 
 Full report: [`results/concurrency_go1275_vs_smarthttp.md`](results/concurrency_go1275_vs_smarthttp.md).
 
 - **Host**: Apple M6 (12 cores, 32 GiB RAM, macOS 27.3 arm64), loopback `127.0.0.1`, `ulimit -n 8192`, `somaxconn=128`
-- **Build**: `lin build --opt speed` (`6.0 MiB` plaintext `lin_smart_http`, `5.1 MiB` `lin_std_http`) vs `go build` (`7.9 MiB` `go_std_http`), `clang -O3 -pthread`
+- **Build**: `lin build --opt speed` (`6.0 MiB` `lin_smart_http`, `5.1 MiB` `lin_std_http`) vs `go build` (`7.9 MiB` `go_std_http`), `clang -O3 -pthread`
 - **Sampling**: `warmup=2s + timed=5s`, `-t 1` for `c=1`, `-t 4` for `c>=16`; peak RSS sampled every `200 ms` via `ps`.
 
 ### 1. Primary Concurrency Ladder (`p=1` HTTP/1.1 Keep-Alive, `GET /ping`, `0 err / 0 reconn`)
 
-| Concurrency | Go 1.27.5 RPS | `smart-http 0.1.4` Default RPS | `smart-http 0.1.4` 256MB (`LIN_MEMLIMIT=256MiB`) RPS | `smart-http` Best / Go | p99 (Go vs `smart-http` Best) |
+| Concurrency | Go 1.27.5 RPS | `smart-http 0.2.0` Default RPS | `smart-http 0.2.0` 256MB (`LIN_MEMLIMIT=256MiB`) RPS | `smart-http` Best / Go | p99 (Go vs `smart-http` Best) |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 49,471.8 (RSS 17.6 MiB) | 53,288.9 (RSS 4.5 MiB) | **55,322.3** (RSS 4.7 MiB) | **1.12×** | 35 µs vs **34 µs** (default 41 µs) |
-| 16 | 164,227.5 (RSS 20.3 MiB) | 172,653.6 (RSS 6.4 MiB) | **180,554.4** (RSS 6.2 MiB) | **1.10×** | 205 µs vs **165 µs** (default 179 µs) |
-| 128 | 172,958.5 (RSS 22.6 MiB) | **192,046.0** (RSS 11.5 MiB) | 182,598.0 (RSS 11.4 MiB) | **1.11×** | 1,430 µs vs **858 µs** (256MB 996 µs) |
-| 512 | 174,086.3 (RSS 34.8 MiB) | **182,771.7** (RSS 27.6 MiB) | 176,447.0 (RSS 27.5 MiB) | **1.05×** | 4,164 µs vs **3,828 µs** (256MB 4,094 µs) |
-| 1024 | 163,825.8 (RSS 49.2 MiB) | 174,697.6 (RSS 50.1 MiB) | **178,259.2** (RSS 49.7 MiB) | **1.09×** | 8,608 µs vs **7,162 µs** (default 7,864 µs) |
+| 1 | 41,841.9 (RSS 17.5 MiB) | **54,079.7** (RSS 4.8 MiB) | 36,618.7 (RSS 4.6 MiB) | **1.29×** | 59 µs vs **39 µs** |
+| 16 | 151,853.6 (RSS 20.6 MiB) | **182,765.8** (RSS 6.4 MiB) | 177,573.2 (RSS 6.7 MiB) | **1.20×** | 240 µs vs **157 µs** (256MB 166 µs) |
+| 128 | 153,320.6 (RSS 23.7 MiB) | 164,952.4 (RSS 11.7 MiB) | **190,592.4** (RSS 11.4 MiB) | **1.24×** | 1,590 µs vs **913 µs** (default 1,017 µs) |
+| 512 | 179,523.0 (RSS 34.0 MiB) | **193,339.5** (RSS 27.2 MiB) | 189,494.9 (RSS 27.4 MiB) | **1.08×** | 4,018 µs vs **3,223 µs** (256MB 3,494 µs) |
+| 1024 | 176,804.2 (RSS 49.1 MiB) | **187,688.6** (RSS 48.4 MiB) | 178,342.3 (RSS 48.2 MiB) | **1.06×** | 7,442 µs vs **6,367 µs** (256MB 7,965 µs) |
 
 ### 2. Pipelined Peak (`t=4, c=64, p=16`) & `std.http` Reference (`0 err / 0 reconn`)
 
 | Server | Profile | RPS | p50 | p99 | Peak RSS | Ratio vs Go |
 |---|---|---:|---:|---:|---:|---:|
-| `smart-http 0.1.4` (default) | `c=64, p=16` | **2,276,556.1** | **412 µs** | 1,297 µs | 9.1 MiB | **5.74×** |
-| `smart-http 0.1.4` (`256MiB`) | `c=64, p=16` | **2,195,898.0** | 427 µs | **1,276 µs** | **9.0 MiB** | **5.54×** |
-| `lin std.http` (`MAX_KA=1e9`) | `c=64, p=16` | 1,256,329.3 | 653 µs | 2,126 µs | 21.4 MiB | 3.17× |
-| `Go 1.27.5 net/http` | `c=64, p=16` | 396,336.8 | 2,525 µs | 3,542 µs | 22.1 MiB | 1.00× |
-| `lin std.http` (`MAX_KA=1e9`) | `c=64, p=1` | 181,443.3 | 334 µs | 888 µs | 16.1 MiB | — |
+| `smart-http 0.2.0` (default) | `c=64, p=16` | **2,457,873.6** | **392 µs** | **1,023 µs** | **9.1 MiB** | **6.07×** |
+| `smart-http 0.2.0` (`256MiB`) | `c=64, p=16` | **2,408,520.1** | 395 µs | 1,090 µs | 9.2 MiB | **5.95×** |
+| `lin std.http` (`MAX_KA=1e9`) | `c=64, p=16` | 1,268,387.4 | 654 µs | 2,000 µs | 19.9 MiB | 3.13× |
+| `Go 1.27.5 net/http` | `c=64, p=16` | 405,114.6 | 2,483 µs | 3,245 µs | 21.3 MiB | 1.00× |
+| `lin std.http` (`MAX_KA=1e9`) | `c=64, p=1` | 180,854.7 | 331 µs | 889 µs | 16.0 MiB | — |
 
 ---
 
@@ -87,10 +87,10 @@ Full report: [`results/concurrency_go1275_vs_smarthttp.md`](results/concurrency_
 ./benchmarks/run_bench.sh
 ```
 
-### 核心结论摘要（`smart-http 0.1.4`，`Lin 0.22.0-rc.1`，Apple M6）
+### 核心结论摘要（`smart-http 0.2.0`，`Lin 0.22.0-rc.1`，Apple M6）
 
-- **`p=1` 全并发阶梯完胜 Go `1.27.5`**：在 `c = 1 / 16 / 128 / 512 / 1024` 五档并发下，吞吐全部领先（**1.05× ~ 1.12× Go**），`p50` 与 `p99` 尾延迟全档更低（`c=128` p99 `858 µs` vs Go `1,430 µs`；`c=1024` p99 `7,162 µs` vs Go `8,608 µs`），`c=1..512` 内存占用仅为 Go 的 **26% ~ 79%**，`c=1024` 峰值 RSS 从 `0.1.3` 的 `112.5 MiB` 压降至 **`49.7 MiB`**（与 Go `49.2 MiB` 持平），20 组测试全档 **0 错误 / 0 重连**。
-- **`p=16` 管线化峰值**：**2,276,556.1 RPS**（**5.74× Go**，峰值 RSS 仅 **9.1 MiB** vs Go `22.1 MiB`）。
-- **二进制体积**：纯明文构建（`features = []`）仅 **`6.0 MiB`**，比 Go `net/http`（`7.9 MiB`）小 24%。
+- **`p=1` 全并发阶梯四项全胜 Go `1.27.5`（吞吐 / p50 / p99 / RSS）**：在 `c = 1 / 16 / 128 / 512 / 1024` 五档并发下，吞吐全部领先（**1.06× ~ 1.29× Go**），`p50` 与 `p99` 全档更低（`c=512` p99 `3,223 µs` vs Go `4,018 µs`；`c=1024` p99 `6,367 µs` vs Go `7,442 µs`），峰值 RSS 在**全部五档**均低于 Go（`c=1` `4.8 MiB` vs `17.5 MiB`，`c=1024` `48.2–48.4 MiB` vs Go `49.1 MiB`），20 组测试全档 **0 错误 / 0 重连**。
+- **`p=16` 管线化峰值**：**2,457,873.6 RPS**（**6.07× Go**，峰值 RSS 仅 **9.1 MiB** vs Go `21.3 MiB`）。
+- **二进制体积**：`0.2.0` 默认 `default = []` 纯明文构建仅 **`6.0 MiB`**，比 Go `net/http`（`7.9 MiB`）小 24%。
 
-详细数据与 `0.1.3 -> 0.1.4` 优化对比见 [`results/concurrency_go1275_vs_smarthttp.md`](results/concurrency_go1275_vs_smarthttp.md)。
+详细数据与 `0.1.3 -> 0.2.0` 优化对比见 [`results/concurrency_go1275_vs_smarthttp.md`](results/concurrency_go1275_vs_smarthttp.md)。
