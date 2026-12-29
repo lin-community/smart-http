@@ -1,4 +1,5 @@
 .lin/
+benchmarks/.bench-out/
 *.exe
 *.out
 *.dll

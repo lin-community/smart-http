@@ -1,0 +1,9 @@
+[package]
+name = "lin_ss_http"
+version = "0.1.0"
+lin = ">=0.22.0"
+entry = "src"
+license = "Apache-2.0"
+
+[dependencies]
+smart_socket = { pkg = "lin-community/smart-socket", version = "^0.2.3" }

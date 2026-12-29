@@ -1,0 +1,47 @@
+import smart_http
+import std.os
+
+fun ParsePort(raw: String, fallback: I64) -> I64 {
+	var acc: I64 = 0
+	var seen = false
+	var i: I64 = 0
+	for i < raw.Len() {
+		let b = raw.ByteAt(i)
+		if b >= b'0' && b <= b'9' {
+			acc = acc * 10 + (b - b'0') as I64
+			seen = true
+		} else {
+			return fallback
+		}
+		i += 1
+	}
+	if seen && acc >= 1 && acc <= 65535 {
+		acc
+	} else {
+		fallback
+	}
+}
+
+fun Main() {
+	let port = match os.LookupEnv("PORT") {
+		.Some(p) => ParsePort(p, 18181)
+		.None => 18181
+	}
+	var router = smart_http.RadixRouter.New()
+	_ = match router.Get("/ping", (var ctx) => ctx.Text(200, "Hello, World!")) {
+		.Ok(_) => {}
+		.Err(e) => panic e.ToString()
+	}
+	let cfg = smart_http.HttpServerConfig.Default()
+	var srv = smart_http.SmartHttpServer.FromRouter(cfg, router)
+	match srv.Listen("127.0.0.1", port as U16) {
+		.Ok(_) => {}
+		.Err(e) => panic e.ToString()
+	}
+	Println("lin_smart_http listening on 127.0.0.1:" + port.ToString() + " maxKeepAliveRequests=" +
+		cfg.maxKeepAliveRequests.ToString())
+	match srv.Serve() {
+		.Ok(_) => {}
+		.Err(e) => panic e.ToString()
+	}
+}

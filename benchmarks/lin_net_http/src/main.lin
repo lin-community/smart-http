@@ -1,0 +1,151 @@
+import core.mem
+import std.net
+import std.os
+
+const SINGLE_HTTP_RESP: String = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 13\r\nConnection: keep-alive\r\n\r\nHello, World!"
+const MAX_BATCH: I64 = 64
+
+fun ParseI64(s: String, fallback: I64) -> I64 {
+	var acc: I64 = 0
+	var seen = false
+	var i: I64 = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b >= b'0' && b <= b'9' {
+			acc = acc * 10 + (b - b'0') as I64
+			seen = true
+		} else {
+			return fallback
+		}
+		i += 1
+	}
+	if seen { acc } else { fallback }
+}
+
+fun BuildRespTable() -> List[List[U8]] {
+	let singleBytes = SINGLE_HTTP_RESP.Bytes()
+	let table = List[List[U8]].WithCapacity(MAX_BATCH + 1)
+	table.Push(List[U8].New())
+	var k: I64 = 1
+	for k <= MAX_BATCH {
+		let buf = List[U8].WithCapacity(singleBytes.Len() * k)
+		var j: I64 = 0
+		for j < k {
+			buf.AppendSlice(singleBytes)
+			j += 1
+		}
+		table.Push(buf)
+		k += 1
+	}
+	table
+}
+
+fun WriteAll(var tcp: net.TcpStream, data: Slice[U8]) -> Bool {
+	var off: I64 = 0
+	let total = data.Len()
+	for off < total {
+		match tcp.Write(data[off..total]) {
+			.Ok(n) => {
+				if n <= 0 {
+					return false
+				}
+				off += n
+			}
+			.Err(_) => return false
+		}
+	}
+	true
+}
+
+fun HandleConn(var tcp: net.TcpStream, respTable: List[List[U8]]) {
+	defer {
+		tcp.Close()
+	}
+	_ = tcp.SetNoDelay(true)
+	let buf = List[U8].WithCapacity(16_384)
+	for true {
+		let nRead = match tcp.Read(buf, 16_384) {
+			.Ok(n) => n
+			.Err(_) => return
+		}
+		if nRead <= 0 {
+			return
+		}
+		let data = buf.AsSlice()
+		let n = data.Len()
+		var count: I64 = 0
+		var pos: I64 = 0
+		for pos + 3 < n && count < MAX_BATCH {
+			let b0 = data[pos]
+			if b0 != b'G' && b0 != b'H' && b0 != b'P' {
+				return
+			}
+			var j = pos + 4
+			var found = false
+			for j + 3 < n {
+				if data[j] == b'\r' && data[j + 1] == b'\n' && data[j + 2] == b'\r' && data[j + 3] == b'\n' {
+					pos = j + 4
+					count += 1
+					found = true
+					break
+				}
+				j += 1
+			}
+			if !found {
+				break
+			}
+		}
+		if pos > 0 {
+			let rem = n - pos
+			if rem == 0 {
+				buf.Clear()
+			} else {
+				fixed (buf) {
+					unsafe {
+						let base = buf.AsPtr() as *U8
+						_ = mem.Move(base, base + pos, rem)
+					}
+				}
+				unsafe buf.SetLen(rem)
+			}
+		} else if n > 65_536 {
+			return
+		}
+		if count > 0 {
+			if !WriteAll(var tcp, respTable[count].AsSlice()) {
+				return
+			}
+		}
+	}
+}
+
+fun Main() {
+	let port = match os.LookupEnv("PORT") {
+		.Some(p) => ParseI64(p, 18084)
+		.None => 18084
+	}
+	let respTable = BuildRespTable()
+	let addr = match net.SocketAddr.FromHostPort("127.0.0.1", port as U16) {
+		.Some(a) => a
+		.None => panic "invalid addr"
+	}
+	var lcfg = net.ListenConfig{}
+	lcfg.backlog = 4096
+	let listener = match net.TcpListener.ListenWith(addr, lcfg) {
+		.Ok(l) => l
+		.Err(e) => panic e.ToString()
+	}
+	Println("lin_net_http listening on 127.0.0.1:" + port.ToString())
+	for true {
+		match listener.Accept() {
+			.Ok(conn) => {
+				let rt = respTable
+				_ = spawn {
+					var c = conn
+					HandleConn(var c, rt)
+				}
+			}
+			.Err(_) => break
+		}
+	}
+}

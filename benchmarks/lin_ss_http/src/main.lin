@@ -1,0 +1,121 @@
+import smart_socket
+import std.os
+
+const SINGLE_HTTP_RESP: String = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 13\r\nConnection: keep-alive\r\n\r\nHello, World!"
+const MAX_BATCH: I64 = 64
+
+fun ParseI64(s: String, fallback: I64) -> I64 {
+	var acc: I64 = 0
+	var seen = false
+	var i: I64 = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b >= b'0' && b <= b'9' {
+			acc = acc * 10 + (b - b'0') as I64
+			seen = true
+		} else {
+			return fallback
+		}
+		i += 1
+	}
+	if seen { acc } else { fallback }
+}
+
+fun BuildRespTable() -> List[smart_socket.SharedBytes] {
+	let singleBytes = SINGLE_HTTP_RESP.Bytes()
+	let table = List[smart_socket.SharedBytes].WithCapacity(MAX_BATCH + 1)
+	table.Push(smart_socket.SharedBytes.FromSlice(b""))
+	var k: I64 = 1
+	for k <= MAX_BATCH {
+		var buf = List[U8].WithCapacity(singleBytes.Len() * k)
+		var j: I64 = 0
+		for j < k {
+			buf.AppendSlice(singleBytes)
+			j += 1
+		}
+		table.Push(smart_socket.SharedBytes.FromOwned(var buf))
+		k += 1
+	}
+	table
+}
+
+// Zero-copy in-place HTTP/1.1 request batch decoder:
+// Scans `buf.ReadableSlice()` for up to `MAX_BATCH` complete `\r\n\r\n` requests,
+// validates HTTP/1.1 method prefix (`GET `), consumes the batch in one call,
+// and returns the exact count of requests decoded with ZERO per-request allocation.
+fun HttpBatchProtocol() -> smart_socket.Protocol[I64] {
+	smart_socket.Protocol[I64]{
+		decode: (var buf) => {
+			let data = buf.ReadableSlice()
+			let n = data.Len()
+			if n < 16 {
+				return .Ok(.None)
+			}
+			var count: I64 = 0
+			var pos: I64 = 0
+			for pos + 3 < n && count < MAX_BATCH {
+				// Quick method sanity check on each request start
+				let b0 = data[pos]
+				if b0 != b'G' && b0 != b'H' && b0 != b'P' {
+					return .Err(smart_socket.SocketError.New(.Protocol, "invalid http method"))
+				}
+				var j = pos + 4
+				var found = false
+				for j + 3 < n {
+					if data[j] == b'\r' && data[j + 1] == b'\n' && data[j + 2] == b'\r' && data[j + 3] == b'\n' {
+						pos = j + 4
+						count += 1
+						found = true
+						break
+					}
+					j += 1
+				}
+				if !found {
+					break
+				}
+			}
+			if count == 0 {
+				if n > 65_536 {
+					return .Err(smart_socket.SocketError.New(.LimitExceeded, "http header too large"))
+				}
+				return .Ok(.None)
+			}
+			buf.Consume(pos)
+			.Ok(.Some(count))
+		}
+		encode: (_count, var _out) => .Ok(.())
+	}
+}
+
+fun Main() {
+	let port = match os.LookupEnv("PORT") {
+		.Some(p) => ParseI64(p, 18083)
+		.None => 18083
+	}
+	let respTable = BuildRespTable()
+	let proto = HttpBatchProtocol()
+	let proc = smart_socket.MessageProcessor[I64].FromHandler { sess, count =>
+		var rem = count
+		for rem > 0 {
+			let chunk = if rem > MAX_BATCH { MAX_BATCH } else { rem }
+			_ = sess.WriteShared(respTable[chunk])
+			rem -= chunk
+		}
+	}
+	var opts = smart_socket.ServerOptions{}
+	opts.readBufferBytes = 16_384
+	opts.writeQueueCap = 512
+	opts.writeBatchMaxBytes = 65_536
+	opts.noDelay = true
+
+	var server = smart_socket.QuickServer[I64].New(proto, proc).WithOptions(opts)
+	match server.Listen("127.0.0.1", port as U16) {
+		.Ok(_) => {}
+		.Err(e) => panic e.ToString()
+	}
+	Println("lin_ss_http listening on 127.0.0.1:" + port.ToString())
+	match server.Serve() {
+		.Ok(_) => {}
+		.Err(e) => panic e.ToString()
+	}
+}

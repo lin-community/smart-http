@@ -1,0 +1,52 @@
+import std.http
+import std.net
+import std.os
+
+fun ParseI64(s: String, fallback: I64) -> I64 {
+	var acc: I64 = 0
+	var seen = false
+	var i: I64 = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b >= b'0' && b <= b'9' {
+			acc = acc * 10 + (b - b'0') as I64
+			seen = true
+		} else {
+			return fallback
+		}
+		i += 1
+	}
+	if seen { acc } else { fallback }
+}
+
+fun Main() {
+	let port = match os.LookupEnv("PORT") {
+		.Some(p) => ParseI64(p, 18081)
+		.None => 18081
+	}
+	let maxKa = match os.LookupEnv("MAX_KA") {
+		.Some(v) => ParseI64(v, 100)
+		.None => 100
+	}
+	let addr = match net.SocketAddr.FromHostPort("127.0.0.1", port as U16) {
+		.Some(a) => a
+		.None => panic "invalid bind addr"
+	}
+	var cfg = http.ServerConfig{}
+	cfg.maxKeepAliveRequests = maxKa
+	cfg.listenOptions.backlog = 4096
+	let srv = match http.Server.Bind(addr, cfg) {
+		.Ok(s) => s
+		.Err(e) => panic e.ToString()
+	}
+	Println("lin_std_http listening on 127.0.0.1:" + port.ToString() + " maxKeepAliveRequests=" + maxKa.ToString())
+	_ = srv.Serve { req =>
+		if req.path == "/ping" {
+			var resp = http.Response.New(200, "OK", "Hello, World!")
+			_ = resp.SetHeader("Content-Type", "text/plain")
+			resp
+		} else {
+			http.Response.New(404, "Not Found", "not found")
+		}
+	}
+}
