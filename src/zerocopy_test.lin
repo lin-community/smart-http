@@ -136,7 +136,8 @@ fun TestVectoredResponseHeaderBodyEmptyAndLarge(t: ^testing.Test) {
 
 @Test
 fun TestSendFileSansIoFallbackRangeHeadAndErrors(t: ^testing.Test) {
-	let tmpPath = "/tmp/smart_http_sansio_sendfile_test.bin"
+	let tmpDir = t.TempDir()
+	let tmpPath = tmpDir + "/smart_http_sansio_sendfile_test.bin"
 	let fileData = MakeHttpPattern(80_000, 37u8)
 	_ = t.AssertOk(fs.WriteBytes(tmpPath, fileData.AsSlice()))
 	defer {
@@ -145,7 +146,7 @@ fun TestSendFileSansIoFallbackRangeHeadAndErrors(t: ^testing.Test) {
 
 	// 1. Error checks on RequestCtx.SendFile / SendFileRange
 	var errCtx = RequestCtx.New(1)
-	let notFound = t.AssertErr(errCtx.SendFile("/tmp/definitely_missing_smart_http_99999.bin", "text/plain"))
+	let notFound = t.AssertErr(errCtx.SendFile(tmpDir + "/definitely_missing_smart_http_99999.bin", "text/plain"))
 	t.Equal(notFound.statusCode, 404)
 	let negOff = t.AssertErr(errCtx.SendFileRange(206, tmpPath, -5, 10, "application/octet-stream"))
 	t.Equal(negOff.statusCode, 400)

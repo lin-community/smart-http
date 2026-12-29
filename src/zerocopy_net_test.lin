@@ -68,7 +68,8 @@ fun ReadHttpResponseExact(var tcp: net.TcpStream) -> struct(String, List[U8]) ! 
 
 @Test
 fun TestNetVectoredHeaderBodyEmptyLargeAndSendFile(t: ^testing.Test) {
-	let tmpPath = "/tmp/smart_http_net_sendfile_test.bin"
+	let tmpDir = t.TempDir()
+	let tmpPath = tmpDir + "/smart_http_net_sendfile_test.bin"
 	let fileData = MakeHttpPattern(98_304, 43u8)
 	_ = t.AssertOk(fs.WriteBytes(tmpPath, fileData.AsSlice()))
 	defer {
@@ -180,7 +181,8 @@ fun TestNetVectoredHeaderBodyEmptyLargeAndSendFile(t: ^testing.Test) {
 
 @Test
 fun TestNetSendFileFastPathDirectTcpAndTlsFallback(t: ^testing.Test) {
-	let tmpPath = "/tmp/smart_http_tls_sendfile_test.bin"
+	let tmpDir = t.TempDir()
+	let tmpPath = tmpDir + "/smart_http_tls_sendfile_test.bin"
 	let fileData = MakeHttpPattern(48_000, 71u8)
 	_ = t.AssertOk(fs.WriteBytes(tmpPath, fileData.AsSlice()))
 	defer {
