@@ -1,0 +1,97 @@
+//! Optional community `tlcp` (0.1.4 GM/T 0024 SM2 dual-cert) `CustomTransport` adapters
+//! for `smart-socket` and `SmartHttpServer.WithTlcp` (enabled by default via `"tlcp"`).
+
+@file:When(BuildTarget.HAS_NET && BuildTarget.Feature("tlcp"))
+
+import dep_tlcp as tlcp
+import smart_socket
+import std.net
+import std.time
+
+/// Builds a `smart-socket` `CustomTransport` handshake adapter powered by community `tlcp` 0.1.4
+/// (GM/T 0024-2014 TLCP 1.1 SM2 dual-certificate signing + encryption transport & optional mTLS).
+pub fun MakeTlcpTransportAdapter(tlcpCfg: tlcp.TlcpServerConfig) -> (net.TcpStream) -> smart_socket.CustomTransport ! smart_socket.SocketError {
+	MakeTlcpTransportAdapterWithHook(tlcpCfg, (_remote: String, _meta: TlsHandshakeMeta) => {})
+}
+
+/// Like `MakeTlcpTransportAdapter`, invoking `onHandshake` with negotiated TLCP metadata per peer.
+pub fun MakeTlcpTransportAdapterWithHook(
+	tlcpCfg: tlcp.TlcpServerConfig,
+	onHandshake: (String, TlsHandshakeMeta) -> Unit,
+) -> (net.TcpStream) -> smart_socket.CustomTransport ! smart_socket.SocketError {
+	(tcp: net.TcpStream) => {
+		let remote = match tcp.PeerAddr() {
+			.Ok(a) => a.ToString()
+			.Err(_) => ""
+		}
+		let stream = match tlcp.TlcpServer.Accept(tcp, tlcpCfg) {
+			.Ok(s) => s
+			.Err(e) => return .Err(smart_socket.SocketError.New(.Tls, e.ToString()))
+		}
+		let peerSubj = match stream.PeerSignCert() {
+			.Some(cert) => cert.subjectCn
+			.None => ""
+		}
+		let meta = TlsHandshakeMeta{
+			protocol: "TLCP1.1"
+			cipherSuite: stream.Suite().Name()
+			alpn: ""
+			peerSubject: peerSubj
+			mutualAuth: stream.IsMutualAuth()
+		}
+		onHandshake(remote, meta)
+		.Ok(WrapTlcpStreamAsCustomTransport(stream))
+	}
+}
+
+/// Wraps an already-established community `tlcp.TlcpStream` as a `smart_socket.CustomTransport`.
+pub fun WrapTlcpStreamAsCustomTransport(stream: tlcp.TlcpStream) -> smart_socket.CustomTransport {
+	let stBox = box stream
+	smart_socket.CustomTransport{
+		readInto: (buf, maxChunk) => {
+			match (*stBox).Read(maxChunk) {
+				.Ok(chunk) => {
+					if chunk.Len() > 0 {
+						buf.AppendSlice(chunk.AsSlice())
+					}
+					.Ok(chunk.Len())
+				}
+				.Err(e) => {
+					if e.kind.Eq(.Timeout) {
+						.Err(smart_socket.SocketError.New(.Timeout, e.message))
+					} else {
+						.Err(smart_socket.SocketError.New(.Tls, e.ToString()))
+					}
+				}
+			}
+		}
+		writeAll: (data) => {
+			match (*stBox).WriteAll(data) {
+				.Ok(_) => .Ok(.())
+				.Err(e) => .Err(smart_socket.SocketError.New(.Tls, e.ToString()))
+			}
+		}
+		setReadTimeoutMs: (ms) => {
+			let d = if ms > 0 {
+				time.Duration.FromMillis(ms)
+			} else {
+				time.Duration.Zero()
+			}
+			(*stBox).SetReadTimeout(d)
+		}
+		close: () => { (*stBox).Close() }
+	}
+}
+
+def SmartHttpServer {
+	/// Enables optional community `tlcp` 0.1.4 GM/T 0024-2014 SM2 dual-certificate HTTPS.
+	pub fun WithTlcp(self, tlcpCfg: tlcp.TlcpServerConfig) -> SmartHttpServer {
+		var next = self
+		next.transportFactory = .Some(metaMap => MakeTlcpTransportAdapterWithHook(tlcpCfg) { remote, meta =>
+			if remote.Len() > 0 {
+				metaMap.With { m => (*m).Set(remote, meta) }
+			}
+		})
+		next
+	}
+}

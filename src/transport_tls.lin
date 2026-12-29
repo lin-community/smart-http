@@ -1,22 +1,12 @@
-//! Community `tls` (0.5.0 TLS 1.3 / mTLS) and optional `tlcp` (0.1.4 GM/T 0024 SM2 dual-cert)
-//! `CustomTransport` adapters for `smart-socket` — zero rewritten TLS/TCP framing.
+//! Community `tls` (0.5.0 TLS 1.3 / mTLS) `CustomTransport` adapters for `smart-socket`
+//! and `SmartHttpServer.WithTls` (enabled by default via the `"tls"` package feature).
 
-@file:When(BuildTarget.HAS_NET)
+@file:When(BuildTarget.HAS_NET && BuildTarget.Feature("tls"))
 
+import dep_tls as tls
 import smart_socket
 import std.net
 import std.time
-import tlcp
-import tls
-
-/// Metadata captured from an authenticated TLS 1.3 or TLCP 1.1 handshake.
-pub struct TlsHandshakeMeta {
-	pub protocol: String
-	pub cipherSuite: String
-	pub alpn: String
-	pub peerSubject: String
-	pub mutualAuth: Bool
-}
 
 /// Builds a `smart-socket` `CustomTransport` handshake adapter powered by community `tls` 0.5.0
 /// (RFC 8446 TLS 1.3, optional X25519MLKEM768 PQ hybrid, and fail-closed mTLS).
@@ -98,77 +88,15 @@ pub fun WrapTlsStreamAsCustomTransport(stream: tls.TlsStream) -> smart_socket.Cu
 	}
 }
 
-/// Builds a `smart-socket` `CustomTransport` handshake adapter powered by community `tlcp` 0.1.4
-/// (GM/T 0024-2014 TLCP 1.1 SM2 dual-certificate signing + encryption transport & optional mTLS).
-pub fun MakeTlcpTransportAdapter(tlcpCfg: tlcp.TlcpServerConfig) -> (net.TcpStream) -> smart_socket.CustomTransport ! smart_socket.SocketError {
-	MakeTlcpTransportAdapterWithHook(tlcpCfg, (_remote: String, _meta: TlsHandshakeMeta) => {})
-}
-
-/// Like `MakeTlcpTransportAdapter`, invoking `onHandshake` with negotiated TLCP metadata per peer.
-pub fun MakeTlcpTransportAdapterWithHook(
-	tlcpCfg: tlcp.TlcpServerConfig,
-	onHandshake: (String, TlsHandshakeMeta) -> Unit,
-) -> (net.TcpStream) -> smart_socket.CustomTransport ! smart_socket.SocketError {
-	(tcp: net.TcpStream) => {
-		let remote = match tcp.PeerAddr() {
-			.Ok(a) => a.ToString()
-			.Err(_) => ""
-		}
-		let stream = match tlcp.TlcpServer.Accept(tcp, tlcpCfg) {
-			.Ok(s) => s
-			.Err(e) => return .Err(smart_socket.SocketError.New(.Tls, e.ToString()))
-		}
-		let peerSubj = match stream.PeerSignCert() {
-			.Some(cert) => cert.subjectCn
-			.None => ""
-		}
-		let meta = TlsHandshakeMeta{
-			protocol: "TLCP1.1"
-			cipherSuite: stream.Suite().Name()
-			alpn: ""
-			peerSubject: peerSubj
-			mutualAuth: stream.IsMutualAuth()
-		}
-		onHandshake(remote, meta)
-		.Ok(WrapTlcpStreamAsCustomTransport(stream))
-	}
-}
-
-/// Wraps an already-established community `tlcp.TlcpStream` as a `smart_socket.CustomTransport`.
-pub fun WrapTlcpStreamAsCustomTransport(stream: tlcp.TlcpStream) -> smart_socket.CustomTransport {
-	let stBox = box stream
-	smart_socket.CustomTransport{
-		readInto: (buf, maxChunk) => {
-			match (*stBox).Read(maxChunk) {
-				.Ok(chunk) => {
-					if chunk.Len() > 0 {
-						buf.AppendSlice(chunk.AsSlice())
-					}
-					.Ok(chunk.Len())
-				}
-				.Err(e) => {
-					if e.kind.Eq(.Timeout) {
-						.Err(smart_socket.SocketError.New(.Timeout, e.message))
-					} else {
-						.Err(smart_socket.SocketError.New(.Tls, e.ToString()))
-					}
-				}
+def SmartHttpServer {
+	/// Enables community `tls` 0.5.0 TLS 1.3 (and optional mTLS via `tlsCfg.requireClientAuth`).
+	pub fun WithTls(self, tlsCfg: tls.TlsServerConfig) -> SmartHttpServer {
+		var next = self
+		next.transportFactory = .Some(metaMap => MakeTlsTransportAdapterWithHook(tlsCfg) { remote, meta =>
+			if remote.Len() > 0 {
+				metaMap.With { m => (*m).Set(remote, meta) }
 			}
-		}
-		writeAll: (data) => {
-			match (*stBox).WriteAll(data) {
-				.Ok(_) => .Ok(.())
-				.Err(e) => .Err(smart_socket.SocketError.New(.Tls, e.ToString()))
-			}
-		}
-		setReadTimeoutMs: (ms) => {
-			let d = if ms > 0 {
-				time.Duration.FromMillis(ms)
-			} else {
-				time.Duration.Zero()
-			}
-			(*stBox).SetReadTimeout(d)
-		}
-		close: () => { (*stBox).Close() }
+		})
+		next
 	}
 }

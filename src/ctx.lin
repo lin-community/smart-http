@@ -1,6 +1,7 @@
 //! Reusable pooled `RequestCtx` with full reset and explicit zeroization of sensitive buffers (Gate 3).
 
 import bytes
+import core.mem
 import std.fs
 
 /// HTTP request method.
@@ -173,10 +174,14 @@ pub struct SendFileSpec {
 /// Returns the number of bytes overwritten.
 pub fun ZeroizeBytes(buf: List[U8]) -> I64 {
 	let n = buf.Len()
-	var i: I64 = 0
-	for i < n {
-		buf.Set(i, 0u8)
-		i += 1
+	if n == 0 {
+		return 0
+	}
+	fixed (buf) {
+		// SAFETY: `buf` is pinned by `fixed` and `n == buf.Len() > 0`, so `[ptr, ptr + n)` is valid writable memory.
+		unsafe {
+			mem.Zero(buf.AsPtr() as *U8, n)
+		}
 	}
 	buf.Clear()
 	n
@@ -201,11 +206,36 @@ pub fun ConstantTimeTokenEqual(a: String, b: String) -> Bool {
 
 /// Returns `true` when `name` is a security-sensitive HTTP header whose bytes should be audited/zeroized.
 pub fun IsSensitiveHeaderName(name: String) -> Bool {
-	bytes.AsciiEqualFold(name, "authorization") ||
-		bytes.AsciiEqualFold(name, "proxy-authorization") || bytes.AsciiEqualFold(name, "cookie") ||
-		bytes.AsciiEqualFold(name, "set-cookie") || bytes.AsciiEqualFold(name, "x-api-key") ||
-		bytes.AsciiEqualFold(name, "x-auth-token") || bytes.AsciiEqualFold(name, "x-csrf-token") ||
-		bytes.AsciiEqualFold(name, "x-session-id")
+	let n = name.Len()
+	if n == 6 {
+		let b0 = name.ByteAt(0)
+		return (b0 == b'c' || b0 == b'C') && bytes.AsciiEqualFold(name, "cookie")
+	}
+	if n == 9 {
+		let b0 = name.ByteAt(0)
+		return (b0 == b'x' || b0 == b'X') && bytes.AsciiEqualFold(name, "x-api-key")
+	}
+	if n == 10 {
+		let b0 = name.ByteAt(0)
+		return (b0 == b's' || b0 == b'S') && bytes.AsciiEqualFold(name, "set-cookie")
+	}
+	if n == 12 {
+		let b0 = name.ByteAt(0)
+		if b0 != b'x' && b0 != b'X' {
+			return false
+		}
+		return bytes.AsciiEqualFold(name, "x-auth-token") ||
+			bytes.AsciiEqualFold(name, "x-csrf-token") || bytes.AsciiEqualFold(name, "x-session-id")
+	}
+	if n == 13 {
+		let b0 = name.ByteAt(0)
+		return (b0 == b'a' || b0 == b'A') && bytes.AsciiEqualFold(name, "authorization")
+	}
+	if n == 19 {
+		let b0 = name.ByteAt(0)
+		return (b0 == b'p' || b0 == b'P') && bytes.AsciiEqualFold(name, "proxy-authorization")
+	}
+	false
 }
 
 const MAX_RETAINED_BUF_CAP: I64 = 65_536
@@ -701,22 +731,51 @@ def RequestCtx {
 		}
 	}
 
+	/// Internal fast-path header setter for compile-time constant safe, non-sensitive headers.
+	fun SetKnownSafeContentType(var self, contentType: String) {
+		let n = self.respHeaders.Len()
+		if n == 0 {
+			self.respHeaders.Push(HeaderEntry{ name: "Content-Type"; value: contentType })
+			return
+		}
+		var i: I64 = 0
+		for i < n {
+			if self.respHeaders[i].name.Len() == 12 &&
+					bytes.AsciiEqualFold(self.respHeaders[i].name, "content-type") {
+				self.respHeaders.Set(i, HeaderEntry{ name: "Content-Type"; value: contentType })
+				return
+			}
+			i += 1
+		}
+		self.respHeaders.Push(HeaderEntry{ name: "Content-Type"; value: contentType })
+	}
+
 	/// Writes a `text/plain; charset=utf-8` response with status `code`.
 	pub fun Text(var self, code: I64, text: String) {
 		self.sendFile = .None
-		self.SetStatus(code)
-		self.SetContentType("text/plain; charset=utf-8")
-		self.respBodyBuf.Clear()
-		self.WriteString(text)
+		self.statusCode = code
+		self.respHandled = true
+		self.SetKnownSafeContentType("text/plain; charset=utf-8")
+		if self.respBodyBuf.Len() > 0 {
+			self.respBodyBuf.Clear()
+		}
+		if text.Len() > 0 {
+			self.respBodyBuf.AppendSlice(text.Bytes())
+		}
 	}
 
 	/// Writes an `application/json; charset=utf-8` response with status `code`.
 	pub fun Json(var self, code: I64, jsonText: String) {
 		self.sendFile = .None
-		self.SetStatus(code)
-		self.SetContentType("application/json; charset=utf-8")
-		self.respBodyBuf.Clear()
-		self.WriteString(jsonText)
+		self.statusCode = code
+		self.respHandled = true
+		self.SetKnownSafeContentType("application/json; charset=utf-8")
+		if self.respBodyBuf.Len() > 0 {
+			self.respBodyBuf.Clear()
+		}
+		if jsonText.Len() > 0 {
+			self.respBodyBuf.AppendSlice(jsonText.Bytes())
+		}
 	}
 
 	/// Writes raw `data` with `contentType` and status `code`.
@@ -880,47 +939,65 @@ def RequestCtx {
 		// Explicitly overwrite every slot before clearing so no stale string reference lingers.
 		let emptyHdr = HeaderEntry{ name: ""; value: "" }
 		let emptyKv = KeyValue{ key: ""; value: "" }
-		var i: I64 = 0
-		for i < self.headers.Len() {
-			self.headers.Set(i, emptyHdr)
-			i += 1
+		let hLen = self.headers.Len()
+		if hLen > 0 {
+			var i: I64 = 0
+			for i < hLen {
+				self.headers.Set(i, emptyHdr)
+				i += 1
+			}
+			self.headers.Clear()
 		}
-		self.headers.Clear()
 
-		i = 0
-		for i < self.queryParams.Len() {
-			self.queryParams.Set(i, emptyKv)
-			i += 1
+		let qLen = self.queryParams.Len()
+		if qLen > 0 {
+			var i: I64 = 0
+			for i < qLen {
+				self.queryParams.Set(i, emptyKv)
+				i += 1
+			}
+			self.queryParams.Clear()
 		}
-		self.queryParams.Clear()
 
-		i = 0
-		for i < self.pathParams.Len() {
-			self.pathParams.Set(i, emptyKv)
-			i += 1
+		let pLen = self.pathParams.Len()
+		if pLen > 0 {
+			var i: I64 = 0
+			for i < pLen {
+				self.pathParams.Set(i, emptyKv)
+				i += 1
+			}
+			self.pathParams.Clear()
 		}
-		self.pathParams.Clear()
 
-		i = 0
-		for i < self.cookies.Len() {
-			self.cookies.Set(i, emptyKv)
-			i += 1
+		let cLen = self.cookies.Len()
+		if cLen > 0 {
+			var i: I64 = 0
+			for i < cLen {
+				self.cookies.Set(i, emptyKv)
+				i += 1
+			}
+			self.cookies.Clear()
 		}
-		self.cookies.Clear()
 
-		i = 0
-		for i < self.trailers.Len() {
-			self.trailers.Set(i, emptyHdr)
-			i += 1
+		let tLen = self.trailers.Len()
+		if tLen > 0 {
+			var i: I64 = 0
+			for i < tLen {
+				self.trailers.Set(i, emptyHdr)
+				i += 1
+			}
+			self.trailers.Clear()
 		}
-		self.trailers.Clear()
 
-		i = 0
-		for i < self.respHeaders.Len() {
-			self.respHeaders.Set(i, emptyHdr)
-			i += 1
+		let rhLen = self.respHeaders.Len()
+		if rhLen > 0 {
+			var i: I64 = 0
+			for i < rhLen {
+				self.respHeaders.Set(i, emptyHdr)
+				i += 1
+			}
+			self.respHeaders.Clear()
 		}
-		self.respHeaders.Clear()
 
 		match self.userValues {
 			.Some(m) => {

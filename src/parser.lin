@@ -45,31 +45,55 @@ fun IsAsciiHex(b: U8) -> Bool {
 /// Returns `.Ok(.Some(lineEnd))` where `lineEnd` is the index of `\r` (and `data[lineEnd+1] == '\n'`),
 /// `.Ok(.None)` if more bytes are needed, or `.Err(Smuggling)` on any bare `\r` or bare `\n`!
 fun FindStrictCrLf(data: Slice[U8], pos: I64, maxScanEnd: I64) -> ?I64 ! HttpError {
-	let limit = if data.Len() < maxScanEnd {
-		data.Len()
+	let dataLen = data.Len()
+	let limit = if dataLen < maxScanEnd {
+		dataLen
 	} else {
 		maxScanEnd
 	}
-	var i = pos
-	for i < limit {
-		let c = data[i]
-		if c == b'\r' {
-			if i + 1 >= data.Len() {
-				// Need at least one more byte to verify `\n` follows `\r`.
-				return .Ok(.None)
+	var found: I64 = -1
+	var errCode: I64 = 0
+	fixed (data) {
+		// SAFETY: `data` is pinned by `fixed`; `0 <= pos <= limit <= data.Len()`, and `i + 1 < dataLen` is checked before `*(p + i + 1)`.
+		unsafe {
+			let p = data.AsPtr()
+			var i = pos
+			for i < limit {
+				let c = *(p + i)
+				if c == b'\r' {
+					if i + 1 >= dataLen {
+						break
+					}
+					if *(p + i + 1) != b'\n' {
+						errCode = 1
+						break
+					}
+					found = i
+					break
+				}
+				if c == b'\n' {
+					errCode = 2
+					break
+				}
+				if c == 0u8 {
+					errCode = 3
+					break
+				}
+				i += 1
 			}
-			if data[i + 1] != b'\n' {
-				return .Err(HttpError.Smuggling("bare CR in HTTP message"))
-			}
-			return .Ok(.Some(i))
 		}
-		if c == b'\n' {
-			return .Err(HttpError.Smuggling("bare LF in HTTP message"))
-		}
-		if c == 0u8 {
-			return .Err(HttpError.Smuggling("NUL byte in HTTP message"))
-		}
-		i += 1
+	}
+	if errCode == 1 {
+		return .Err(HttpError.Smuggling("bare CR in HTTP message"))
+	}
+	if errCode == 2 {
+		return .Err(HttpError.Smuggling("bare LF in HTTP message"))
+	}
+	if errCode == 3 {
+		return .Err(HttpError.Smuggling("NUL byte in HTTP message"))
+	}
+	if found >= 0 {
+		return .Ok(.Some(found))
 	}
 	.Ok(.None)
 }
@@ -191,44 +215,67 @@ fun ValidatePortDigits(port: Slice[U8]) -> Unit ! HttpError {
 	.Ok(.())
 }
 
-/// Validates RFC 9112 request-target bytes and splits into `(path, rawQuery, absoluteHostOpt)`.
-fun ParseAndValidateTarget(method: HttpMethod, target: Slice[U8]) -> struct(String, String, ?String) ! HttpError {
+/// Validates RFC 9112 request-target bytes and splits into `(rawTarget, path, rawQuery, absoluteHostOpt)`.
+fun ParseAndValidateTarget(
+	method: HttpMethod,
+	target: Slice[U8],
+) -> struct(String, String, String, ?String) ! HttpError {
 	let n = target.Len()
 	if n == 0 {
 		return .Err(HttpError.BadRequest("empty request-target"))
 	}
-	// Reject control chars, whitespace, `#` fragment, and malformed `%XX` escapes.
-	var i: I64 = 0
-	for i < n {
-		let c = target[i]
-		if c <= 0x20u8 || c >= 0x7Fu8 || c == b'#' {
-			return .Err(HttpError.BadRequest("invalid byte in request-target"))
-		}
-		if c == b'%' {
-			if i + 2 >= n || !IsAsciiHex(target[i + 1]) || !IsAsciiHex(target[i + 2]) {
-				return .Err(HttpError.BadRequest("malformed percent-encoding in request-target"))
+	// Single-pass scan: reject control chars, whitespace, `#` fragment, malformed `%XX` escapes,
+	// and locate the first `?` delimiter simultaneously.
+	var firstQ: I64 = -1
+	var badCode: I64 = 0
+	fixed (target) {
+		// SAFETY: `target` is pinned by `fixed`; `i < n == target.Len()` and `i + 2 < n` is checked before percent reads.
+		unsafe {
+			let p = target.AsPtr()
+			var i: I64 = 0
+			for i < n {
+				let c = *(p + i)
+				if c <= 0x20u8 || c >= 0x7Fu8 || c == b'#' {
+					badCode = 1
+					break
+				}
+				if c == b'?' && firstQ < 0 {
+					firstQ = i
+				} else if c == b'%' {
+					if i + 2 >= n || !IsAsciiHex(*(p + i + 1)) || !IsAsciiHex(*(p + i + 2)) {
+						badCode = 2
+						break
+					}
+					i += 3
+					continue
+				}
+				i += 1
 			}
-			i += 3
-			continue
 		}
-		i += 1
+	}
+	if badCode == 1 {
+		return .Err(HttpError.BadRequest("invalid byte in request-target"))
+	}
+	if badCode == 2 {
+		return .Err(HttpError.BadRequest("malformed percent-encoding in request-target"))
 	}
 
-	// Origin-form: `/...`
+	// Origin-form: `/...` (common fast path — avoids duplicate String alloc when no `?query`).
 	if target[0] == b'/' {
-		let qIdx = FindByteInSlice(target, b'?')
-		if qIdx >= 0 {
-			let path = String.FromBytes(target[0..qIdx])
-			let query = String.FromBytes(target[qIdx + 1..n])
-			return .Ok(.(path, query, .None))
+		if firstQ >= 0 {
+			let rawTarget = String.FromBytes(target)
+			let path = String.FromBytes(target[0..firstQ])
+			let query = String.FromBytes(target[firstQ + 1..n])
+			return .Ok(.(rawTarget, path, query, .None))
 		}
-		return .Ok(.(String.FromBytes(target), "", .None))
+		let path = String.FromBytes(target)
+		return .Ok(.(path, path, "", .None))
 	}
 
 	// Asterisk-form: `*` (only valid for OPTIONS per RFC 9112 §3.2.4)
 	if n == 1 && target[0] == b'*' {
 		match method {
-			.Options => return .Ok(.("*", "", .None))
+			.Options => return .Ok(.("*", "*", "", .None))
 			_ => return .Err(HttpError.BadRequest("asterisk-form target only valid for OPTIONS"))
 		}
 	}
@@ -237,7 +284,8 @@ fun ParseAndValidateTarget(method: HttpMethod, target: Slice[U8]) -> struct(Stri
 	match method {
 		.Connect => {
 			try ValidateHostHeader(target)
-			return .Ok(.(String.FromBytes(target), "", .Some(String.FromBytes(target))))
+			let s = String.FromBytes(target)
+			return .Ok(.(s, s, "", .Some(s)))
 		}
 		_ => {}
 	}
@@ -252,6 +300,7 @@ fun ParseAndValidateTarget(method: HttpMethod, target: Slice[U8]) -> struct(Stri
 	if schemeEnd < 0 {
 		return .Err(HttpError.BadRequest("invalid request-target form"))
 	}
+	let rawTarget = String.FromBytes(target)
 	let rest = target[schemeEnd..n]
 	let slashIdx = FindByteInSlice(rest, b'/')
 	let qIdx0 = FindByteInSlice(rest, b'?')
@@ -266,17 +315,117 @@ fun ParseAndValidateTarget(method: HttpMethod, target: Slice[U8]) -> struct(Stri
 	try ValidateHostHeader(absHost)
 	let absHostStr = String.FromBytes(absHost)
 	if hostEnd == rest.Len() {
-		return .Ok(.("/", "", .Some(absHostStr)))
+		return .Ok(.(rawTarget, "/", "", .Some(absHostStr)))
 	}
 	let tail = rest[hostEnd..rest.Len()]
 	if tail[0] == b'?' {
-		return .Ok(.("/", String.FromBytes(tail[1..tail.Len()]), .Some(absHostStr)))
+		return .Ok(.(rawTarget, "/", String.FromBytes(tail[1..tail.Len()]), .Some(absHostStr)))
 	}
 	let qIdx = FindByteInSlice(tail, b'?')
 	if qIdx >= 0 {
-		return .Ok(.(String.FromBytes(tail[0..qIdx]), String.FromBytes(tail[qIdx + 1..tail.Len()]), .Some(absHostStr)))
+		return .Ok(.(rawTarget, String.FromBytes(tail[0..qIdx]), String.FromBytes(tail[qIdx + 1..tail.Len()]), .Some(absHostStr)))
 	}
-	.Ok(.(String.FromBytes(tail), "", .Some(absHostStr)))
+	.Ok(.(rawTarget, String.FromBytes(tail), "", .Some(absHostStr)))
+}
+
+fun SliceEqExact(a: Slice[U8], b: Slice[U8]) -> Bool {
+	let n = a.Len()
+	if n != b.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < n {
+		if a[i] != b[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+/// Returns a static string literal for common exact-case HTTP header names (0 heap allocs),
+/// falling back to `String.FromBytes(raw)` while preserving exact original casing.
+fun InternCommonHeaderName(raw: Slice[U8]) -> String {
+	let n = raw.Len()
+	if n == 4 {
+		if SliceEqExact(raw, b"Host") {
+			return "Host"
+		}
+		if SliceEqExact(raw, b"host") {
+			return "host"
+		}
+	} else if n == 6 {
+		if SliceEqExact(raw, b"Accept") {
+			return "Accept"
+		}
+		if SliceEqExact(raw, b"Cookie") {
+			return "Cookie"
+		}
+		if SliceEqExact(raw, b"accept") {
+			return "accept"
+		}
+		if SliceEqExact(raw, b"cookie") {
+			return "cookie"
+		}
+	} else if n == 7 {
+		if SliceEqExact(raw, b"Upgrade") {
+			return "Upgrade"
+		}
+	} else if n == 10 {
+		if SliceEqExact(raw, b"Connection") {
+			return "Connection"
+		}
+		if SliceEqExact(raw, b"User-Agent") {
+			return "User-Agent"
+		}
+		if SliceEqExact(raw, b"connection") {
+			return "connection"
+		}
+		if SliceEqExact(raw, b"user-agent") {
+			return "user-agent"
+		}
+	} else if n == 12 {
+		if SliceEqExact(raw, b"Content-Type") {
+			return "Content-Type"
+		}
+		if SliceEqExact(raw, b"content-type") {
+			return "content-type"
+		}
+	} else if n == 13 {
+		if SliceEqExact(raw, b"Authorization") {
+			return "Authorization"
+		}
+	} else if n == 14 {
+		if SliceEqExact(raw, b"Content-Length") {
+			return "Content-Length"
+		}
+		if SliceEqExact(raw, b"content-length") {
+			return "content-length"
+		}
+	} else if n == 15 {
+		if SliceEqExact(raw, b"Accept-Encoding") {
+			return "Accept-Encoding"
+		}
+	} else if n == 17 {
+		if SliceEqExact(raw, b"Transfer-Encoding") {
+			return "Transfer-Encoding"
+		}
+	}
+	String.FromBytes(raw)
+}
+
+fun InternCommonConnValue(raw: Slice[U8]) -> String {
+	let n = raw.Len()
+	if n == 10 && SliceEqExact(raw, b"keep-alive") {
+		return "keep-alive"
+	}
+	if n == 5 && SliceEqExact(raw, b"close") {
+		return "close"
+	}
+	if n == 7 && SliceEqExact(raw, b"Upgrade") {
+		return "Upgrade"
+	}
+	String.FromBytes(raw)
 }
 
 fun FindByteInSlice(data: Slice[U8], target: U8) -> I64 {
@@ -488,8 +637,7 @@ pub fun ParseRequestHead(data: Slice[U8], limits: HttpLimits, var ctx: RequestCt
 	}
 
 	let method = HttpMethod.FromBytes(methodSlice)
-	let .(path, rawQuery, absHostOpt) = try ParseAndValidateTarget(method, targetSlice)
-	let rawTarget = String.FromBytes(targetSlice)
+	let .(rawTarget, path, rawQuery, absHostOpt) = try ParseAndValidateTarget(method, targetSlice)
 	ctx.SetRequestLine(method, rawTarget, path, rawQuery, version)
 	if rawQuery.Len() > 0 {
 		ParseQueryIntoCtx(rawQuery, var ctx)
@@ -581,8 +729,41 @@ pub fun ParseRequestHead(data: Slice[U8], limits: HttpLimits, var ctx: RequestCt
 		}
 		let valSlice = line[vs..ve]
 
-		// Strict RFC 9112 framing & routing header checks:
-		if SliceEqFoldLower(nameSlice, b"content-length") {
+		// Strict RFC 9112 framing & routing header checks (length-gated fast dispatch):
+		let nameLen = nameSlice.Len()
+		var headerValStr = ""
+		var hasHeaderValStr = false
+		if nameLen == 4 && SliceEqFoldLower(nameSlice, b"host") {
+			hostCount += 1
+			if hostCount > 1 {
+				return .Err(HttpError.Smuggling("duplicate Host header"))
+			}
+			try ValidateHostHeader(valSlice)
+			hostValue = String.FromBytes(valSlice)
+			headerValStr = hostValue
+			hasHeaderValStr = true
+		} else if nameLen == 10 && SliceEqFoldLower(nameSlice, b"connection") {
+			// Scan comma-separated connection option tokens.
+			var cStart: I64 = 0
+			var ci: I64 = 0
+			for ci <= valSlice.Len() {
+				if ci == valSlice.Len() || valSlice[ci] == b',' {
+					let .(ts, te) = TrimOwsRange(valSlice, cStart, ci)
+					if te > ts {
+						let tok = valSlice[ts..te]
+						if SliceEqFoldLower(tok, b"close") {
+							connClose = true
+						} else if SliceEqFoldLower(tok, b"keep-alive") {
+							connKeepAlive = true
+						}
+					}
+					cStart = ci + 1
+				}
+				ci += 1
+			}
+			headerValStr = InternCommonConnValue(valSlice)
+			hasHeaderValStr = true
+		} else if nameLen == 14 && SliceEqFoldLower(nameSlice, b"content-length") {
 			if hasTransferEncoding {
 				return .Err(HttpError.Smuggling("conflicting Content-Length and Transfer-Encoding"))
 			}
@@ -595,7 +776,7 @@ pub fun ParseRequestHead(data: Slice[U8], limits: HttpLimits, var ctx: RequestCt
 			}
 			hasContentLength = true
 			contentLength = cl
-		} else if SliceEqFoldLower(nameSlice, b"transfer-encoding") {
+		} else if nameLen == 17 && SliceEqFoldLower(nameSlice, b"transfer-encoding") {
 			if version.Eq(.Http10) {
 				return .Err(HttpError.Smuggling("Transfer-Encoding forbidden in HTTP/1.0"))
 			}
@@ -625,41 +806,21 @@ pub fun ParseRequestHead(data: Slice[U8], limits: HttpLimits, var ctx: RequestCt
 				return .Err(HttpError.NotImplemented("unsupported Transfer-Encoding coding"))
 			}
 			teChunked = true
-		} else if SliceEqFoldLower(nameSlice, b"host") {
-			hostCount += 1
-			if hostCount > 1 {
-				return .Err(HttpError.Smuggling("duplicate Host header"))
-			}
-			try ValidateHostHeader(valSlice)
-			hostValue = String.FromBytes(valSlice)
-		} else if SliceEqFoldLower(nameSlice, b"connection") {
-			// Scan comma-separated connection option tokens.
-			var cStart: I64 = 0
-			var ci: I64 = 0
-			for ci <= valSlice.Len() {
-				if ci == valSlice.Len() || valSlice[ci] == b',' {
-					let .(ts, te) = TrimOwsRange(valSlice, cStart, ci)
-					if te > ts {
-						let tok = valSlice[ts..te]
-						if SliceEqFoldLower(tok, b"close") {
-							connClose = true
-						} else if SliceEqFoldLower(tok, b"keep-alive") {
-							connKeepAlive = true
-						}
-					}
-					cStart = ci + 1
-				}
-				ci += 1
-			}
-		} else if SliceEqFoldLower(nameSlice, b"upgrade") {
+		} else if nameLen == 7 && SliceEqFoldLower(nameSlice, b"upgrade") {
 			if valSlice.Len() > 0 {
 				hasUpgrade = true
 			}
-		} else if SliceEqFoldLower(nameSlice, b"cookie") {
+		} else if nameLen == 6 && SliceEqFoldLower(nameSlice, b"cookie") {
 			ParseCookiesIntoCtx(valSlice, var ctx)
 		}
 
-		ctx.AddRequestHeader(String.FromBytes(nameSlice), String.FromBytes(valSlice))
+		let finalName = InternCommonHeaderName(nameSlice)
+		let finalVal = if hasHeaderValStr {
+			headerValStr
+		} else {
+			String.FromBytes(valSlice)
+		}
+		ctx.AddRequestHeader(finalName, finalVal)
 		pos = nextPos
 	}
 

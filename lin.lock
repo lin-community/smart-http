@@ -20,6 +20,26 @@ version = "0.3.7"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
+name = "dep_tlcp"
+git = "https://github.com/lin-community/tlcp.git"
+requested = "version:^0.1.4"
+rev = "a98f64bd183e502f78573aebad0dfc403d307b36"
+pkg = "lin-community/tlcp"
+version = "0.1.5"
+registry = "https://linlang-dev.github.io/packages"
+deps = ["asn1", "gm"]
+
+[[package]]
+name = "dep_tls"
+git = "https://github.com/lin-community/tls.git"
+requested = "version:^0.5.0"
+rev = "2375ad01540ec5475fd70d2888d2cf770a17103e"
+pkg = "lin-community/tls"
+version = "0.5.1"
+registry = "https://linlang-dev.github.io/packages"
+deps = ["pqc"]
+
+[[package]]
 name = "gm"
 git = "https://github.com/lin-community/gm.git"
 requested = "version:>=0.3.0"
@@ -45,23 +65,3 @@ rev = "6ac4de65a685b1b3402694127d0c369088efec6f"
 pkg = "lin-community/smart-socket"
 version = "0.2.3"
 registry = "https://linlang-dev.github.io/packages"
-
-[[package]]
-name = "tlcp"
-git = "https://github.com/lin-community/tlcp.git"
-requested = "version:^0.1.4"
-rev = "1abb37646e40914e90858759f7388f535dde9d74"
-pkg = "lin-community/tlcp"
-version = "0.1.4"
-registry = "https://linlang-dev.github.io/packages"
-deps = ["asn1", "gm"]
-
-[[package]]
-name = "tls"
-git = "https://github.com/lin-community/tls.git"
-requested = "version:^0.5.0"
-rev = "c0a974dad215aa685d5df1d3dcb84e4dc759ffcc"
-pkg = "lin-community/tls"
-version = "0.5.0"
-registry = "https://linlang-dev.github.io/packages"
-deps = ["pqc"]

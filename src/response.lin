@@ -31,8 +31,13 @@ pub fun IsSafeOutboundHeader(name: String, value: String) -> Bool {
 
 /// Appends decimal ASCII representation of non-negative `n` directly to `out` with zero string allocations.
 pub fun AppendDecimalI64(out: List[U8], n: I64) {
-	if n == 0 {
-		out.Push(b'0')
+	if n >= 0 && n < 10 {
+		out.Push((b'0' as I64 + n) as U8)
+		return
+	}
+	if n >= 10 && n < 100 {
+		out.Push((b'0' as I64 + n / 10) as U8)
+		out.Push((b'0' as I64 + n % 10) as U8)
 		return
 	}
 	var v = n
@@ -76,44 +81,45 @@ pub fun AppendHexI64(out: List[U8], n: I64) {
 	}
 }
 
-/// Encodes ONLY `ctx`'s HTTP/1.1 response status-line and headers (with explicit `bodyLen`) directly
-/// into `out`, enforcing CRLF header-splitting protection.
-///
-/// Returns `.Ok(true)` if the caller should transmit the `bodyLen`-byte response body after `out`,
-/// or `.Ok(false)` when no body is permitted (`1xx`/`204`/`304`/`HEAD`/empty body).
-pub fun EncodeResponseHead(ctx: RequestCtx, serverHeader: String, bodyLen: I64, out: List[U8]) -> Bool ! HttpError {
+fun EncodeResponseHeadImpl(
+	ctx: RequestCtx,
+	serverHeader: String,
+	bodyLen: I64,
+	out: List[U8],
+	serverHeaderValidated: Bool,
+) -> Bool ! HttpError {
 	if ctx.HasInvalidRespHeader() {
 		return .Err(HttpError.Smuggling("invalid CRLF or control character in outbound response header"))
 	}
-	if serverHeader.Len() > 0 && !IsSafeOutboundHeader("Server", serverHeader) {
+	if !serverHeaderValidated && serverHeader.Len() > 0 && !IsSafeOutboundHeader("Server", serverHeader) {
 		return .Err(HttpError.Smuggling("invalid CRLF or control character in Server header"))
 	}
 
-	// Pre-validate all outbound headers before appending any wire bytes to `out`.
+	// `ctx.respHeaders` is private and every entry passed `IsSafeOutboundHeader` on insertion,
+	// so we only need length-gated framing-header conflict detection here.
 	var hasContentLength = false
 	var hasTransferEncoding = false
 	var hasConnection = false
 	var hasServer = false
 	let hdrs = ctx.RespHeaders()
+	let hdrCount = hdrs.Len()
 	var vi: I64 = 0
-	for vi < hdrs.Len() {
+	for vi < hdrCount {
 		let h = hdrs[vi]
-		if !IsSafeOutboundHeader(h.name, h.value) {
-			return .Err(HttpError.Smuggling("invalid CRLF or control character in outbound response header"))
-		}
-		if bytes.AsciiEqualFold(h.name, "content-length") {
+		let nlen = h.name.Len()
+		if nlen == 14 && bytes.AsciiEqualFold(h.name, "content-length") {
 			if hasContentLength || hasTransferEncoding {
 				return .Err(HttpError.Smuggling("conflicting or duplicate Content-Length in outbound response"))
 			}
 			hasContentLength = true
-		} else if bytes.AsciiEqualFold(h.name, "transfer-encoding") {
+		} else if nlen == 17 && bytes.AsciiEqualFold(h.name, "transfer-encoding") {
 			if hasContentLength {
 				return .Err(HttpError.Smuggling("conflicting Transfer-Encoding and Content-Length in outbound response"))
 			}
 			hasTransferEncoding = true
-		} else if bytes.AsciiEqualFold(h.name, "connection") {
+		} else if nlen == 10 && bytes.AsciiEqualFold(h.name, "connection") {
 			hasConnection = true
-		} else if bytes.AsciiEqualFold(h.name, "server") {
+		} else if nlen == 6 && bytes.AsciiEqualFold(h.name, "server") {
 			hasServer = true
 		}
 		vi += 1
@@ -126,60 +132,101 @@ pub fun EncodeResponseHead(ctx: RequestCtx, serverHeader: String, bodyLen: I64, 
 		_ => false
 	}
 
-	bytes.AppendString(out, "HTTP/1.1 ")
-	AppendDecimalI64(out, status)
-	out.Push(b' ')
-	bytes.AppendString(out, StatusReason(status))
-	bytes.AppendString(out, "\r\n")
+	out.Reserve(160 + hdrCount * 32)
+	if status == 200 {
+		out.AppendSlice(b"HTTP/1.1 200 OK\r\n")
+	} else if status == 204 {
+		out.AppendSlice(b"HTTP/1.1 204 No Content\r\n")
+	} else if status == 404 {
+		out.AppendSlice(b"HTTP/1.1 404 Not Found\r\n")
+	} else if status == 400 {
+		out.AppendSlice(b"HTTP/1.1 400 Bad Request\r\n")
+	} else if status == 201 {
+		out.AppendSlice(b"HTTP/1.1 201 Created\r\n")
+	} else {
+		out.AppendSlice(b"HTTP/1.1 ")
+		AppendDecimalI64(out, status)
+		out.Push(b' ')
+		out.AppendSlice(StatusReason(status).Bytes())
+		out.AppendSlice(b"\r\n")
+	}
 
 	var i: I64 = 0
-	for i < hdrs.Len() {
+	for i < hdrCount {
 		let h = hdrs[i]
-		bytes.AppendString(out, h.name)
-		bytes.AppendString(out, ": ")
-		bytes.AppendString(out, h.value)
-		bytes.AppendString(out, "\r\n")
+		out.AppendSlice(h.name.Bytes())
+		out.AppendSlice(b": ")
+		out.AppendSlice(h.value.Bytes())
+		out.AppendSlice(b"\r\n")
 		i += 1
 	}
 
 	if !hasServer && serverHeader.Len() > 0 {
-		bytes.AppendString(out, "Server: ")
-		bytes.AppendString(out, serverHeader)
-		bytes.AppendString(out, "\r\n")
+		out.AppendSlice(b"Server: ")
+		out.AppendSlice(serverHeader.Bytes())
+		out.AppendSlice(b"\r\n")
 	}
 
 	if !isNoBodyStatus && !hasContentLength && !hasTransferEncoding {
-		bytes.AppendString(out, "Content-Length: ")
+		out.AppendSlice(b"Content-Length: ")
 		AppendDecimalI64(out, bodyLen)
-		bytes.AppendString(out, "\r\n")
+		if !hasConnection && status != 101 {
+			if ctx.KeepAlive() {
+				out.AppendSlice(b"\r\nConnection: keep-alive\r\n\r\n")
+			} else {
+				out.AppendSlice(b"\r\nConnection: close\r\n\r\n")
+			}
+			return .Ok(!isHeadReq && bodyLen > 0)
+		}
+		out.AppendSlice(b"\r\n")
 	}
 
 	if !hasConnection && status != 101 {
 		if ctx.KeepAlive() {
-			bytes.AppendString(out, "Connection: keep-alive\r\n")
+			out.AppendSlice(b"Connection: keep-alive\r\n\r\n")
 		} else {
-			bytes.AppendString(out, "Connection: close\r\n")
+			out.AppendSlice(b"Connection: close\r\n\r\n")
 		}
+		return .Ok(!isNoBodyStatus && !isHeadReq && bodyLen > 0)
 	}
 
-	bytes.AppendString(out, "\r\n")
+	out.AppendSlice(b"\r\n")
 	.Ok(!isNoBodyStatus && !isHeadReq && bodyLen > 0)
+}
+
+/// Encodes ONLY `ctx`'s HTTP/1.1 response status-line and headers (with explicit `bodyLen`) directly
+/// into `out`, enforcing CRLF header-splitting protection.
+///
+/// Returns `.Ok(true)` if the caller should transmit the `bodyLen`-byte response body after `out`,
+/// or `.Ok(false)` when no body is permitted (`1xx`/`204`/`304`/`HEAD`/empty body).
+pub fun EncodeResponseHead(ctx: RequestCtx, serverHeader: String, bodyLen: I64, out: List[U8]) -> Bool ! HttpError {
+	EncodeResponseHeadImpl(ctx, serverHeader, bodyLen, out, false)
 }
 
 /// Encodes `ctx`'s HTTP/1.1 response headers into `headOut` and returns a zero-copy slice view of
 /// the response body (`b""` for `HEAD` / `1xx` / `204` / `304` / empty body) for vectored I/O.
 pub fun EncodeResponseVectored(ctx: RequestCtx, serverHeader: String, headOut: List[U8]) -> Slice[U8] ! HttpError {
 	let body = ctx.RespBody()
-	let shouldSendBody = try EncodeResponseHead(ctx, serverHeader, body.Len(), headOut)
+	let shouldSendBody = try EncodeResponseHeadImpl(ctx, serverHeader, body.Len(), headOut, false)
 	if shouldSendBody { .Ok(body) } else { .Ok(b"") }
 }
 
 /// Encodes `ctx`'s HTTP/1.1 response directly into `out`, enforcing CRLF header-splitting protection.
 pub fun EncodeResponse(ctx: RequestCtx, serverHeader: String, out: List[U8]) -> Unit ! HttpError {
 	let body = ctx.RespBody()
-	let shouldSendBody = try EncodeResponseHead(ctx, serverHeader, body.Len(), out)
+	let shouldSendBody = try EncodeResponseHeadImpl(ctx, serverHeader, body.Len(), out, false)
 	if shouldSendBody {
-		bytes.AppendSlice(out, body)
+		out.AppendSlice(body)
+	}
+	.Ok(.())
+}
+
+/// Internal hot-path response encoder when `serverHeader` was already validated at server start.
+fun EncodeResponseFast(ctx: RequestCtx, serverHeader: String, out: List[U8]) -> Unit ! HttpError {
+	let body = ctx.RespBody()
+	let shouldSendBody = try EncodeResponseHeadImpl(ctx, serverHeader, body.Len(), out, true)
+	if shouldSendBody {
+		out.AppendSlice(body)
 	}
 	.Ok(.())
 }
