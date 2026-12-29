@@ -95,14 +95,54 @@ fun EncodeResponseHeadImpl(
 		return .Err(HttpError.Smuggling("invalid CRLF or control character in Server header"))
 	}
 
+	// Fast path: `ctx.Text` / `ctx.Json` with no custom response headers (`respHeaders.Len() == 0`).
+	let hdrCount = ctx.respHeaders.Len()
+	let status = ctx.StatusCode()
+	let isNoBodyStatus = (status >= 100 && status < 200) || status == 204 || status == 304
+	let isHeadReq = match ctx.Method() {
+		.Head => true
+		_ => false
+	}
+
+	if hdrCount == 0 && ctx.fastContentType.Len() > 0 && status == 200 {
+		out.Reserve(160)
+		if serverHeader == "smart-http/0.1" {
+			if ctx.fastContentType == "text/plain; charset=utf-8" {
+				out.AppendSlice(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nServer: smart-http/0.1\r\nContent-Length: ")
+			} else if ctx.fastContentType == "application/json; charset=utf-8" {
+				out.AppendSlice(b"HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nServer: smart-http/0.1\r\nContent-Length: ")
+			} else {
+				out.AppendSlice(b"HTTP/1.1 200 OK\r\nContent-Type: ")
+				out.AppendSlice(ctx.fastContentType.Bytes())
+				out.AppendSlice(b"\r\nServer: smart-http/0.1\r\nContent-Length: ")
+			}
+		} else {
+			out.AppendSlice(b"HTTP/1.1 200 OK\r\nContent-Type: ")
+			out.AppendSlice(ctx.fastContentType.Bytes())
+			out.AppendSlice(b"\r\n")
+			if serverHeader.Len() > 0 {
+				out.AppendSlice(b"Server: ")
+				out.AppendSlice(serverHeader.Bytes())
+				out.AppendSlice(b"\r\n")
+			}
+			out.AppendSlice(b"Content-Length: ")
+		}
+		AppendDecimalI64(out, bodyLen)
+		if ctx.KeepAlive() {
+			out.AppendSlice(b"\r\nConnection: keep-alive\r\n\r\n")
+		} else {
+			out.AppendSlice(b"\r\nConnection: close\r\n\r\n")
+		}
+		return .Ok(!isHeadReq && bodyLen > 0)
+	}
+
 	// `ctx.respHeaders` is private and every entry passed `IsSafeOutboundHeader` on insertion,
 	// so we only need length-gated framing-header conflict detection here.
 	var hasContentLength = false
 	var hasTransferEncoding = false
 	var hasConnection = false
 	var hasServer = false
-	let hdrs = ctx.RespHeaders()
-	let hdrCount = hdrs.Len()
+	let hdrs = ctx.respHeaders.AsSlice()
 	var vi: I64 = 0
 	for vi < hdrCount {
 		let h = hdrs[vi]
@@ -125,13 +165,6 @@ fun EncodeResponseHeadImpl(
 		vi += 1
 	}
 
-	let status = ctx.StatusCode()
-	let isNoBodyStatus = (status >= 100 && status < 200) || status == 204 || status == 304
-	let isHeadReq = match ctx.Method() {
-		.Head => true
-		_ => false
-	}
-
 	out.Reserve(160 + hdrCount * 32)
 	if status == 200 {
 		out.AppendSlice(b"HTTP/1.1 200 OK\r\n")
@@ -151,6 +184,11 @@ fun EncodeResponseHeadImpl(
 		out.AppendSlice(b"\r\n")
 	}
 
+	if hdrCount == 0 && ctx.fastContentType.Len() > 0 {
+		out.AppendSlice(b"Content-Type: ")
+		out.AppendSlice(ctx.fastContentType.Bytes())
+		out.AppendSlice(b"\r\n")
+	}
 	var i: I64 = 0
 	for i < hdrCount {
 		let h = hdrs[i]

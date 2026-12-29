@@ -1,19 +1,21 @@
 //! High-performance HTTP/1.1 server built directly on `smart-socket`'s `QuickServer`,
-//! `Protocol`, `SwitchableProtocol`, `SharedBytes`, and `Hijack` with optional community
-//! `tls` (feature `"with-tls"`) and `tlcp` (feature `"with-tlcp"`) transports.
+//! fiber-local `directWrite` mode, `WithSessionFactory`, `Protocol`, `SwitchableProtocol`,
+//! `SharedBytes`, and `Hijack` with optional community `tls` (feature `"with-tls"`) and
+//! `tlcp` (feature `"with-tlcp"`) transports.
 //!
-//! Hot-path architecture (v0.1.2):
-//! - Zero global mutex locks per HTTP/1.1 request: `PerConnState` is captured directly by the
-//!   per-connection protocol closure (0 `conns` map lock) and embeds a dedicated reusable
-//!   `RequestCtx` reset & zeroized locally between requests (0 `pool` mutex lock).
-//! - Zero-copy `FlushConnOut` ownership transfer directly to `smart-socket`'s `WriteOwned`
-//!   (and `WriteVectoredPair` for large >= 4 KiB bodies without concatenating into `outBuf`).
-//! - Pipelined batches decode, dispatch, and coalesce inside a single `DecodeHttpStep` pass,
-//!   bypassing `SwitchableProtocol` locking until an explicit protocol upgrade occurs.
+//! Hot-path architecture (v0.1.4):
+//! - Single I/O fiber per connection (`ServerOptions.directWrite = true`): halves per-connection
+//!   fiber stack RSS, eliminates writer-coroutine channel hops & context switches on `p=1`, and
+//!   writes directly into `smart-socket`'s reusable fiber-local `outBuf` (`0` intermediate allocs).
+//! - Lock-free `WithSessionFactory`: both `Protocol` and `MessageProcessor` capture `^PerConnState`
+//!   directly (0 global `conns` map mutex on connect, request, upgrade, hijack, or disconnect).
+//! - Embedded per-connection `RequestCtx` with lazy zero-alloc buffers, span-backed header lookup,
+//!   and batched sharded pool metrics.
+//! - Zero-copy `FlushOutVectored` for large `>= 4 KiB` bodies and `SendFileOut` for kernel
+//!   zero-copy `TcpStream.SendFile` (with automatic chunked TLS/TLCP fallback).
 
 @file:When(BuildTarget.HAS_NET)
 
-import bytes
 import core.atomic
 import smart_socket
 import std.net
@@ -29,8 +31,7 @@ pub struct TlsHandshakeMeta {
 
 /// Wire event decoded per step by `SmartHttpServer`'s `smart_socket.Protocol[HttpWireEvent]`.
 pub enum HttpWireEvent {
-	/// A complete HTTP request (or streaming body chunk) has been processed into the connection's outBuf
-	/// or requires dispatch; `bufferedRemaining` is `ReadBuffer.ReadableLen()` immediately after consume.
+	/// A complete HTTP request (or streaming body chunk) requires special processor dispatch (`Hijack`/`Upgrade`).
 	DispatchReady(I64)
 	/// Pending coalesced output exists while the next pipelined request is still incomplete.
 	FlushPending
@@ -66,6 +67,7 @@ enum PendingSpecial {
 
 const POOL_STAT_SHARDS: I64 = 64
 const VECTORED_BODY_THRESHOLD: I64 = 4_096
+const STAT_FLUSH_INTERVAL: I64 = 64
 
 struct PoolStatShard {
 	acquired: atomic.I64
@@ -86,13 +88,15 @@ struct PerConnState {
 	ctxUsedOnce: Bool
 	decoder: BodyDecoder
 	requestsHandled: I64
-	outBuf: List[U8]
-	hasPendingOut: Bool
 	streamingMode: Bool
 	earlyResponded: Bool
 	pendingSpecial: PendingSpecial
 	shouldClose: Bool
 	upgraded: Bool
+	cleanedUp: Bool
+	lastEncErr: ?HttpError
+	lastShouldSendBody: Bool
+	encodeFastWriter: (var List[U8]) -> Unit
 	sw: ?smart_socket.SwitchableProtocol[HttpWireEvent]
 	swProto: ?smart_socket.Protocol[HttpWireEvent]
 	remoteAddr: String
@@ -134,7 +138,6 @@ struct SharedHttpRuntime {
 	nextCtxId: atomic.I64
 	idleCtxs: Mutex[List[RequestCtx]]
 	statShards: List[^PoolStatShard]
-	conns: Mutex[Map[I64, ^PerConnState]]
 	peerMeta: Mutex[Map[String, TlsHandshakeMeta]]
 }
 
@@ -279,15 +282,11 @@ def SmartHttpServer {
 			nextCtxId: atomic.I64.New(1)
 			idleCtxs: Mutex[List[RequestCtx]].New(List[RequestCtx].WithCapacity(idleInitCap))
 			statShards: shards
-			conns: Mutex[Map[I64, ^PerConnState]].New(Map[I64, ^PerConnState].New())
 			peerMeta: Mutex[Map[String, TlsHandshakeMeta]].New(Map[String, TlsHandshakeMeta].New())
 		}
 
-		let fallbackProto = smart_socket.Protocol[HttpWireEvent]{
-			decode: (var _buf) => .Ok(.None)
-			encode: (_ev, var _out) => .Ok(.())
-		}
-		let processor = BuildHttpProcessor(rt)
+		let fallbackProto = smart_socket.Protocol[HttpWireEvent]{ decode: (var _rb) => .Ok(.None); encode: (_ev, var _out) => .Ok(.()) }
+		let fallbackProc = smart_socket.MessageProcessor[HttpWireEvent]{ process: (_s, _ev) => {}; onStateEvent: (_s, _ev) => {} }
 		let sockOpts = smart_socket.ServerOptions{
 			readBufferBytes: self.cfg.readBufferBytes
 			maxReadBufferBytes: self.cfg.maxReadBufferBytes
@@ -299,12 +298,15 @@ def SmartHttpServer {
 			idleScanMs: 0
 			backpressure: .Block
 			noDelay: self.cfg.noDelay
+			directWrite: true
+			outBufInitCap: 512
+			outBufMaxRetain: 16_384
 		}
 
 		var q = smart_socket.QuickServer[HttpWireEvent]
-			.New(fallbackProto, processor)
+			.New(fallbackProto, fallbackProc)
 			.WithOptions(sockOpts)
-			.WithProtocolFactory(sess => BuildConnProtocol(rt, sess))
+			.WithSessionFactory(sess => BuildConnSessionPipeline(rt, sess))
 
 		match self.hub {
 			.Some(h) => {
@@ -495,37 +497,30 @@ fun FlushLocalStats(rt: ^SharedHttpRuntime, st: ^PerConnState) {
 }
 
 /// Resets and explicitly zeroizes the connection's embedded `RequestCtx` locally (0 mutex locks!).
-fun ResetConnCtx(st: ^PerConnState) {
+fun ResetConnCtx(rt: ^SharedHttpRuntime, st: ^PerConnState) {
 	let z = (*st).ctx.Reset()
 	(*st).ctxDirty = false
 	(*st).ctxUsedOnce = true
 	(*st).localReleased += 1
 	(*st).localZeroized += z
+	if (*st).localReleased >= STAT_FLUSH_INTERVAL {
+		FlushLocalStats(rt, st)
+	}
 }
 
-/// Zero-copy flush: transfers ownership of `(*st).outBuf` directly to `session.WriteOwned`
-/// with zero `AppendSlice` memcpy and replaces `(*st).outBuf` with an adaptively sized buffer.
-fun FlushConnOut(rt: ^SharedHttpRuntime, session: smart_socket.Session, st: ^PerConnState) {
-	FlushLocalStats(rt, st)
-	let n = (*st).outBuf.Len()
-	if n == 0 {
-		(*st).hasPendingOut = false
-		return
+/// Encodes an error response directly into `smart-socket`'s fiber-local `outBuf` and flushes it.
+fun WriteAndFlushError(session: smart_socket.Session, statusCode: I64, message: String, serverHeader: String) {
+	_ = session.WriteOutWith { var out =>
+		out.Clear()
+		EncodeErrorResponse(statusCode, message, serverHeader, out)
 	}
-	var wire = (*st).outBuf
-	let nextCap = if n < 256 {
-		256
-	} else if n > 32_768 {
-		32_768
-	} else {
-		n + 128
-	}
-	(*st).outBuf = List[U8].WithCapacity(nextCap)
-	(*st).hasPendingOut = false
-	_ = session.WriteOwned(var wire)
+	_ = session.FlushOut()
 }
 
-fun BuildConnProtocol(rt: ^SharedHttpRuntime, session: smart_socket.Session) -> smart_socket.Protocol[HttpWireEvent] {
+fun BuildConnSessionPipeline(
+	rt: ^SharedHttpRuntime,
+	session: smart_socket.Session,
+) -> smart_socket.SessionPipeline[HttpWireEvent] {
 	let .(initCtx, fromIdle) = AcquireConnCtx(rt)
 	let sid = session.Id()
 	let shardIdx = sid & POOL_STAT_SHARDS - 1
@@ -537,8 +532,6 @@ fun BuildConnProtocol(rt: ^SharedHttpRuntime, session: smart_socket.Session) -> 
 		ctxUsedOnce: false
 		decoder: BodyDecoder.New(.None, (*rt).cfg.limits)
 		requestsHandled: 0
-		outBuf: List[U8].WithCapacity(512)
-		hasPendingOut: false
 		streamingMode: match (*rt).streamHandler {
 			.Some(_) => true
 			.None => false
@@ -547,6 +540,10 @@ fun BuildConnProtocol(rt: ^SharedHttpRuntime, session: smart_socket.Session) -> 
 		pendingSpecial: .None
 		shouldClose: false
 		upgraded: false
+		cleanedUp: false
+		lastEncErr: .None
+		lastShouldSendBody: false
+		encodeFastWriter: (var _out) => {}
 		sw: .None
 		swProto: .None
 		remoteAddr: session.RemoteAddr()
@@ -557,6 +554,16 @@ fun BuildConnProtocol(rt: ^SharedHttpRuntime, session: smart_socket.Session) -> 
 		localReleased: 0
 		localReused: 0
 		localZeroized: 0
+	}
+
+	let serverHdr = (*rt).cfg.serverHeader
+	(*st).encodeFastWriter = (var out) => {
+		match EncodeResponseFast((*st).ctx, serverHdr, out) {
+			.Ok(_) => {}
+			.Err(err) => {
+				(*st).lastEncErr = .Some(err)
+			}
+		}
 	}
 
 	// Only allocate SwitchableProtocol when an upgrade callback is configured; even then,
@@ -571,11 +578,7 @@ fun BuildConnProtocol(rt: ^SharedHttpRuntime, session: smart_socket.Session) -> 
 		.None => {}
 	}
 
-	// Register `st` ONLY for connection teardown (`CleanupConn`) and rare Hijack/Upgrade callbacks;
-	// normal HTTP/1.1 request decode & dispatch never touches `(*rt).conns`!
-	(*rt).conns.With { m => (*m).Set(sid, st) }
-
-	smart_socket.Protocol[HttpWireEvent]{
+	let proto = smart_socket.Protocol[HttpWireEvent]{
 		decode: (var rb) => {
 			if !(*st).upgraded {
 				return DecodeHttpStep(rt, session, st, var rb)
@@ -601,9 +604,116 @@ fun BuildConnProtocol(rt: ^SharedHttpRuntime, session: smart_socket.Session) -> 
 			}
 		}
 	}
+
+	let proc = smart_socket.MessageProcessor[HttpWireEvent]{
+		process: (sess, ev) => {
+			match ev {
+				.UpgradedFrame(frame) => {
+					match (*rt).upgradedFrameCb {
+						.Some(cb) => cb(sess, frame)
+						.None => {}
+					}
+					return
+				}
+				.FlushPending => {
+					_ = sess.FlushOut()
+					return
+				}
+				.DispatchReady(bufferedRemaining) => {
+					let special = (*st).pendingSpecial
+					(*st).pendingSpecial = .None
+					match special {
+						.Hijack => {
+							if (*st).ctx.respHandled &&
+									((*st).ctx.respHeaders.Len() > 0 ||
+									(*st).ctx.fastContentType.Len() > 0 ||
+									(*st).ctx.RespBody().Len() > 0 ||
+									(*st).ctx.StatusCode() != 200 ||
+									(*st).ctx.HasInvalidRespHeader()) {
+								(*st).lastEncErr = .None
+								_ = sess.WriteOutWith { var out =>
+									match EncodeResponseFast((*st).ctx, (*rt).cfg.serverHeader, out) {
+										.Ok(_) => {}
+										.Err(err) => {
+											(*st).lastEncErr = .Some(err)
+										}
+									}
+								}
+								match (*st).lastEncErr {
+									.Some(err) => {
+										(*st).lastEncErr = .None
+										ResetConnCtx(rt, st)
+										FlushLocalStats(rt, st)
+										WriteAndFlushError(sess, err.statusCode, err.message, (*rt).cfg.serverHeader)
+										(*st).phase = .Closed
+										sess.Close(false)
+										return
+									}
+									.None => {}
+								}
+							}
+							_ = sess.FlushOut()
+							(*st).requestsHandled += 1
+							(*st).phase = .Upgraded
+							var sessMut = sess
+							match sessMut.Hijack() {
+								.Ok(hconn) => match (*rt).hijackCb {
+									.Some(hcb) => hcb(sess, var (*st).ctx, hconn)
+									.None => {}
+								}
+								.Err(_) => {
+									sess.Close(true)
+								}
+							}
+							ResetConnCtx(rt, st)
+							FlushLocalStats(rt, st)
+						}
+						.Upgrade => {
+							_ = sess.FlushOut()
+							var switched = false
+							match (*rt).upgradeCb {
+								.Some(ucb) => match (*st).sw {
+									.Some(sw) => {
+										switched = ucb(sess, var (*st).ctx, sw)
+									}
+									.None => {}
+								}
+								.None => {}
+							}
+							if switched {
+								// Guarantee 101 Switching Protocols (whether written via WriteOwned or AppendOut)
+								// hits the wire in strict FIFO order before any upgraded frames decode or reply.
+								_ = sess.Flush(5_000)
+								(*st).upgraded = true
+								(*st).requestsHandled += 1
+								(*st).phase = .Upgraded
+								ResetConnCtx(rt, st)
+								FlushLocalStats(rt, st)
+								return
+							}
+							FinishStandardResponse(rt, sess, st, bufferedRemaining)
+						}
+						.None => {}
+					}
+				}
+			}
+		}
+		onStateEvent: (sess, ev) => match ev {
+			.SessionClosed => CleanupConn(rt, st, sess.RemoteAddr(), sess.IsTls())
+			.SessionHijacked => CleanupConn(rt, st, sess.RemoteAddr(), sess.IsTls())
+			.DecodeError(_) => CleanupConn(rt, st, sess.RemoteAddr(), sess.IsTls())
+			.ReadIdle => {
+				sess.Close(false)
+			}
+			_ => {}
+		}
+	}
+
+	smart_socket.SessionPipeline[HttpWireEvent]{ protocol: proto; processor: proc }
 }
 
-/// Encodes and flushes a standard (non-hijack, non-upgrade) HTTP/1.1 response from `(*st).ctx`.
+/// Encodes and flushes a standard (non-hijack, non-upgrade) HTTP/1.1 response from `(*st).ctx`
+/// directly into `smart-socket`'s fiber-local `outBuf` (0 intermediate allocs, 0 channel hops).
 fun FinishStandardResponse(
 	rt: ^SharedHttpRuntime,
 	session: smart_socket.Session,
@@ -615,39 +725,49 @@ fun FinishStandardResponse(
 	// 1. SendFile fast path (kernel `TcpStream.SendFile` on TCP, chunked `std.fs.File` on TLS/TLCP)
 	match (*st).ctx.PendingSendFile() {
 		.Some(spec) => {
-			FlushConnOut(rt, session, st)
-			var head = List[U8].WithCapacity(256)
-			match EncodeResponseHeadImpl((*st).ctx, (*rt).cfg.serverHeader, spec.count, head, true) {
-				.Ok(shouldSendBody) => {
-					_ = session.WriteOwned(var head)
-					if shouldSendBody {
-						match session.SendFile(spec.path, spec.offset, spec.count) {
-							.Ok(_) => {}
-							.Err(_) => {
-								(*st).requestsHandled += 1
-								ResetConnCtx(st)
-								FlushLocalStats(rt, st)
-								(*st).phase = .Closed
-								session.Close(false)
-								return
-							}
-						}
+			(*st).lastShouldSendBody = false
+			(*st).lastEncErr = .None
+			_ = session.WriteOutWith { var out =>
+				match EncodeResponseHeadImpl((*st).ctx, (*rt).cfg.serverHeader, spec.count, out, true) {
+					.Ok(shouldSend) => {
+						(*st).lastShouldSendBody = shouldSend
+					}
+					.Err(err) => {
+						(*st).lastEncErr = .Some(err)
 					}
 				}
-				.Err(err) => {
-					(*st).outBuf.Clear()
-					EncodeErrorResponse(err.statusCode, err.message, (*rt).cfg.serverHeader, (*st).outBuf)
-					ResetConnCtx(st)
-					FlushConnOut(rt, session, st)
+			}
+			match (*st).lastEncErr {
+				.Some(err) => {
+					(*st).lastEncErr = .None
+					ResetConnCtx(rt, st)
+					FlushLocalStats(rt, st)
+					WriteAndFlushError(session, err.statusCode, err.message, (*rt).cfg.serverHeader)
 					(*st).phase = .Closed
 					session.Close(false)
 					return
 				}
+				.None => {}
+			}
+			if (*st).lastShouldSendBody {
+				match session.SendFileOut(spec.path, spec.offset, spec.count) {
+					.Ok(_) => {}
+					.Err(_) => {
+						(*st).requestsHandled += 1
+						ResetConnCtx(rt, st)
+						FlushLocalStats(rt, st)
+						(*st).phase = .Closed
+						session.Close(false)
+						return
+					}
+				}
+			} else {
+				_ = session.FlushOut()
 			}
 			(*st).requestsHandled += 1
-			ResetConnCtx(st)
-			FlushLocalStats(rt, st)
+			ResetConnCtx(rt, st)
 			if !keepAlive {
+				FlushLocalStats(rt, st)
 				(*st).phase = .Closed
 				session.Close(false)
 			} else {
@@ -658,37 +778,44 @@ fun FinishStandardResponse(
 		.None => {}
 	}
 
-	// 2. Large-body zero-copy vectored path (`>= 4 KiB` bodies avoid copying into `outBuf`).
-	let bodyLen = (*st).ctx.RespBody().Len()
+	// 2. Large-body zero-copy vectored path (`>= 4 KiB` bodies avoid copying into `outBuf` via `FlushOutVectored`).
+	let body = (*st).ctx.RespBody()
+	let bodyLen = body.Len()
 	if bodyLen >= VECTORED_BODY_THRESHOLD &&
-			ShouldFlushNow(keepAlive, bufferedRemaining, (*st).outBuf.Len() + bodyLen + 256, (*rt).cfg.flushThreshold) {
-		if (*st).outBuf.Len() > 0 {
-			FlushConnOut(rt, session, st)
-		}
-		var head = List[U8].WithCapacity(256)
-		match EncodeResponseHeadImpl((*st).ctx, (*rt).cfg.serverHeader, bodyLen, head, true) {
-			.Ok(shouldSendBody) => {
-				if shouldSendBody {
-					var body = (*st).ctx.TakeRespBody()
-					_ = session.WriteVectoredPair(var head, var body)
-				} else {
-					_ = session.WriteOwned(var head)
+			ShouldFlushNow(keepAlive, bufferedRemaining, session.OutBufLen() + bodyLen + 256, (*rt).cfg.flushThreshold) {
+		(*st).lastShouldSendBody = false
+		(*st).lastEncErr = .None
+		_ = session.WriteOutWith { var out =>
+			match EncodeResponseHeadImpl((*st).ctx, (*rt).cfg.serverHeader, bodyLen, out, true) {
+				.Ok(shouldSend) => {
+					(*st).lastShouldSendBody = shouldSend
+				}
+				.Err(err) => {
+					(*st).lastEncErr = .Some(err)
 				}
 			}
-			.Err(err) => {
-				(*st).outBuf.Clear()
-				EncodeErrorResponse(err.statusCode, err.message, (*rt).cfg.serverHeader, (*st).outBuf)
-				ResetConnCtx(st)
-				FlushConnOut(rt, session, st)
+		}
+		match (*st).lastEncErr {
+			.Some(err) => {
+				(*st).lastEncErr = .None
+				ResetConnCtx(rt, st)
+				FlushLocalStats(rt, st)
+				WriteAndFlushError(session, err.statusCode, err.message, (*rt).cfg.serverHeader)
 				(*st).phase = .Closed
 				session.Close(false)
 				return
 			}
+			.None => {}
+		}
+		if (*st).lastShouldSendBody {
+			_ = session.FlushOutVectored(body)
+		} else {
+			_ = session.FlushOut()
 		}
 		(*st).requestsHandled += 1
-		ResetConnCtx(st)
-		FlushLocalStats(rt, st)
+		ResetConnCtx(rt, st)
 		if !keepAlive {
+			FlushLocalStats(rt, st)
 			(*st).phase = .Closed
 			session.Close(false)
 		} else {
@@ -697,32 +824,33 @@ fun FinishStandardResponse(
 		return
 	}
 
-	// 3. Standard fast path: encode headers + body directly into `(*st).outBuf`, coalesce pipelined
-	//    responses, and transfer `(*st).outBuf` with zero memcpy on flush!
-	match EncodeResponseFast((*st).ctx, (*rt).cfg.serverHeader, (*st).outBuf) {
-		.Ok(_) => {
-			(*st).hasPendingOut = (*st).outBuf.Len() > 0
-		}
-		.Err(err) => {
-			(*st).outBuf.Clear()
-			EncodeErrorResponse(err.statusCode, err.message, (*rt).cfg.serverHeader, (*st).outBuf)
-			ResetConnCtx(st)
-			FlushConnOut(rt, session, st)
+	// 3. Standard hot path: encode headers + body directly into `smart-socket`'s fiber-local `outBuf`
+	//    with zero heap allocations, zero closure allocations, and zero memcpy!
+	(*st).lastEncErr = .None
+	_ = session.WriteOutWith((*st).encodeFastWriter)
+	match (*st).lastEncErr {
+		.Some(err) => {
+			(*st).lastEncErr = .None
+			ResetConnCtx(rt, st)
+			FlushLocalStats(rt, st)
+			WriteAndFlushError(session, err.statusCode, err.message, (*rt).cfg.serverHeader)
 			(*st).phase = .Closed
 			session.Close(false)
 			return
 		}
+		.None => {}
 	}
 
 	(*st).requestsHandled += 1
-	ResetConnCtx(st)
+	ResetConnCtx(rt, st)
 
-	if ShouldFlushNow(keepAlive, bufferedRemaining, (*st).outBuf.Len(), (*rt).cfg.flushThreshold) {
-		FlushConnOut(rt, session, st)
+	if ShouldFlushNow(keepAlive, bufferedRemaining, session.OutBufLen(), (*rt).cfg.flushThreshold) {
+		_ = session.FlushOut()
 	}
 
 	if !keepAlive {
-		FlushConnOut(rt, session, st)
+		_ = session.FlushOut()
+		FlushLocalStats(rt, st)
 		(*st).phase = .Closed
 		session.Close(false)
 	} else {
@@ -749,25 +877,20 @@ fun DispatchCompletedRequest(
 				.Some(shared) => {
 					let keepAlive = (*st).ctx.KeepAlive()
 					(*st).requestsHandled += 1
-					ResetConnCtx(st)
-					if (*st).outBuf.Len() == 0 &&
-							ShouldFlushNow(keepAlive, bufferedRemaining, shared.Len(), (*rt).cfg.flushThreshold) {
-						FlushLocalStats(rt, st)
-						_ = session.WriteShared(shared)
+					ResetConnCtx(rt, st)
+					if ShouldFlushNow(
+							keepAlive,
+							bufferedRemaining,
+							session.OutBufLen() + shared.Len(),
+							(*rt).cfg.flushThreshold,
+						) {
+						_ = session.FlushOutVectored(shared.AsSlice())
 					} else {
-						bytes.AppendSlice((*st).outBuf, shared.AsSlice())
-						(*st).hasPendingOut = true
-						if ShouldFlushNow(
-								keepAlive,
-								bufferedRemaining,
-								(*st).outBuf.Len(),
-								(*rt).cfg.flushThreshold,
-							) {
-							FlushConnOut(rt, session, st)
-						}
+						_ = session.AppendOut(shared.AsSlice())
 					}
 					if !keepAlive {
-						FlushConnOut(rt, session, st)
+						_ = session.FlushOut()
+						FlushLocalStats(rt, st)
 						(*st).phase = .Closed
 						session.Close(false)
 					} else {
@@ -793,7 +916,7 @@ fun DispatchCompletedRequest(
 		h(var (*st).ctx)
 	}
 
-	// 3. Raw `Hijack()` handoff must execute inside `MessageProcessor.process` (`EnterHijackCallback` active).
+	// 3. Raw `Hijack()` handoff must execute inside `MessageProcessor.process` (`callbackActive == true`).
 	if (*st).ctx.IsHijackRequested() {
 		(*st).pendingSpecial = .Hijack
 		return .Some(.DispatchReady(bufferedRemaining))
@@ -805,7 +928,7 @@ fun DispatchCompletedRequest(
 		return .Some(.DispatchReady(bufferedRemaining))
 	}
 
-	// 5. Standard HTTP/1.1 response (coalesced pipelining / zero-copy flush / SendFile / vectored).
+	// 5. Standard HTTP/1.1 response (coalesced pipelining / zero-copy direct flush / SendFile / vectored).
 	FinishStandardResponse(rt, session, st, bufferedRemaining)
 	.None
 }
@@ -818,14 +941,14 @@ fun FailProtocolAndClose(
 	countRelease: Bool,
 ) {
 	if countRelease {
-		ResetConnCtx(st)
+		ResetConnCtx(rt, st)
 	} else if (*st).ctxDirty {
 		let z = (*st).ctx.Reset()
 		(*st).ctxDirty = false
 		(*st).localZeroized += z
 	}
-	EncodeErrorResponse(err.statusCode, err.message, (*rt).cfg.serverHeader, (*st).outBuf)
-	FlushConnOut(rt, session, st)
+	FlushLocalStats(rt, st)
+	WriteAndFlushError(session, err.statusCode, err.message, (*rt).cfg.serverHeader)
 	(*st).shouldClose = true
 	(*st).phase = .Closed
 	session.Close(false)
@@ -845,8 +968,8 @@ fun DecodeHttpStep(
 			.ReadingHead => {
 				let avail = rb.ReadableLen()
 				if avail <= 0 {
-					if (*st).hasPendingOut {
-						FlushConnOut(rt, session, st)
+					if session.OutBufLen() > 0 {
+						_ = session.FlushOut()
 					}
 					return .Ok(.None)
 				}
@@ -869,14 +992,13 @@ fun DecodeHttpStep(
 				(*st).ctx.SetConnMeta((*st).remoteAddr, (*st).isTls, (*st).peerSubject, (*st).requestsHandled + 1)
 				match ParseRequestHead(rb.ReadableSlice(), cfg.limits, var (*st).ctx) {
 					.Ok(.Incomplete) => {
-						// Reset any partially parsed head fields so next arrival starts completely clean.
 						let z = (*st).ctx.Reset()
 						(*st).ctxDirty = false
 						(*st).localZeroized += z
 						// Partial next request sits in ReadBuffer while earlier pipelined responses are buffered:
 						// flush immediately so there is zero stall!
-						if (*st).hasPendingOut {
-							FlushConnOut(rt, session, st)
+						if session.OutBufLen() > 0 {
+							_ = session.FlushOut()
 						}
 						return .Ok(.None)
 					}
@@ -899,6 +1021,13 @@ fun DecodeHttpStep(
 
 						if !(*st).streamingMode {
 							match framing {
+								.None => {
+									// Fast path for body-less requests (GET/HEAD/DELETE): skip BodyDecoder setup!
+									match DispatchCompletedRequest(rt, session, st, rb.ReadableLen()) {
+										.Some(ev) => return .Ok(.Some(ev))
+										.None => continue
+									}
+								}
 								.ContentLength(cl) => {
 									if cl > cfg.limits.maxBufferedBodyBytes {
 										FailProtocolAndClose(
@@ -1037,145 +1166,31 @@ fun DecodeHttpStep(
 	.Ok(.None)
 }
 
-fun BuildHttpProcessor(rt: ^SharedHttpRuntime) -> smart_socket.MessageProcessor[HttpWireEvent] {
-	smart_socket.MessageProcessor[HttpWireEvent]{
-		process: (session, ev) => {
-			match ev {
-				.UpgradedFrame(frame) => {
-					match (*rt).upgradedFrameCb {
-						.Some(cb) => cb(session, frame)
-						.None => {}
-					}
-					return
-				}
-				.FlushPending => {
-					let stOpt = (*rt).conns.With(m => (*m).Get(session.Id()))
-					match stOpt {
-						.Some(st) => FlushConnOut(rt, session, st)
-						.None => {}
-					}
-					return
-				}
-				.DispatchReady(bufferedRemaining) => {
-					let stOpt = (*rt).conns.With(m => (*m).Get(session.Id()))
-					let st = match stOpt {
-						.Some(s) => s
-						.None => return
-					}
-					let special = (*st).pendingSpecial
-					(*st).pendingSpecial = .None
-					match special {
-						.Hijack => {
-							if (*st).ctx.respHandled &&
-									((*st).ctx.RespHeaders().Len() > 0 ||
-									(*st).ctx.RespBody().Len() > 0 ||
-									(*st).ctx.StatusCode() != 200 ||
-									(*st).ctx.HasInvalidRespHeader()) {
-								match EncodeResponseFast((*st).ctx, (*rt).cfg.serverHeader, (*st).outBuf) {
-									.Ok(_) => {}
-									.Err(err) => {
-										(*st).outBuf.Clear()
-										EncodeErrorResponse(
-											err.statusCode,
-											err.message,
-											(*rt).cfg.serverHeader,
-											(*st).outBuf,
-										)
-										ResetConnCtx(st)
-										FlushConnOut(rt, session, st)
-										(*st).phase = .Closed
-										session.Close(false)
-										return
-									}
-								}
-							}
-							FlushConnOut(rt, session, st)
-							(*st).requestsHandled += 1
-							(*st).phase = .Upgraded
-							var sessMut = session
-							match sessMut.Hijack() {
-								.Ok(hconn) => match (*rt).hijackCb {
-									.Some(hcb) => hcb(session, var (*st).ctx, hconn)
-									.None => {}
-								}
-								.Err(_) => {
-									session.Close(true)
-								}
-							}
-							ResetConnCtx(st)
-							FlushLocalStats(rt, st)
-						}
-						.Upgrade => {
-							FlushConnOut(rt, session, st)
-							var switched = false
-							match (*rt).upgradeCb {
-								.Some(ucb) => match (*st).sw {
-									.Some(sw) => {
-										switched = ucb(session, var (*st).ctx, sw)
-									}
-									.None => {}
-								}
-								.None => {}
-							}
-							if switched {
-								(*st).upgraded = true
-								(*st).requestsHandled += 1
-								(*st).phase = .Upgraded
-								ResetConnCtx(st)
-								FlushLocalStats(rt, st)
-								return
-							}
-							FinishStandardResponse(rt, session, st, bufferedRemaining)
-						}
-						.None => {}
-					}
-				}
-			}
-		}
-		onStateEvent: (session, ev) => match ev {
-			.SessionClosed => CleanupConn(rt, session.Id(), session.RemoteAddr(), session.IsTls())
-			.SessionHijacked => CleanupConn(rt, session.Id(), session.RemoteAddr(), session.IsTls())
-			.DecodeError(_) => CleanupConn(rt, session.Id(), session.RemoteAddr(), session.IsTls())
-			.ReadIdle => {
-				session.Close(false)
-			}
-			_ => {}
-		}
+fun CleanupConn(rt: ^SharedHttpRuntime, st: ^PerConnState, remoteAddr: String, isTls: Bool) {
+	if (*st).cleanedUp {
+		return
 	}
-}
-
-fun CleanupConn(rt: ^SharedHttpRuntime, sid: I64, remoteAddr: String, isTls: Bool) {
+	(*st).cleanedUp = true
 	if isTls && remoteAddr.Len() > 0 {
 		(*rt).peerMeta.With { m =>
 			_ = (*m).Delete(remoteAddr)
 		}
 	}
-	let stOpt = (*rt).conns.With { m =>
-		let found = (*m).Get(sid)
-		_ = (*m).Delete(sid)
-		found
+	if (*st).ctxDirty {
+		let z = (*st).ctx.Reset()
+		(*st).ctxDirty = false
+		(*st).localZeroized += z
 	}
-	match stOpt {
-		.Some(st) => {
-			if (*st).ctxDirty {
-				let z = (*st).ctx.Reset()
-				(*st).ctxDirty = false
-				(*st).localZeroized += z
-			}
-			_ = ZeroizeBytes((*st).outBuf)
-			(*st).phase = .Closed
-			FlushLocalStats(rt, st)
-			// Return the clean zeroized RequestCtx to the idle pool for subsequent connections.
-			let cap = (*rt).cfg.ctxPoolCap
-			if cap > 0 {
-				let recycled = (*st).ctx
-				(*rt).idleCtxs.With { l =>
-					if (*l).Len() < cap {
-						(*l).Push(recycled)
-					}
-				}
+	(*st).phase = .Closed
+	FlushLocalStats(rt, st)
+	// Return the clean zeroized RequestCtx to the idle pool for subsequent connections.
+	let cap = (*rt).cfg.ctxPoolCap
+	if cap > 0 {
+		let recycled = (*st).ctx
+		(*rt).idleCtxs.With { l =>
+			if (*l).Len() < cap {
+				(*l).Push(recycled)
 			}
 		}
-		.None => {}
 	}
 }

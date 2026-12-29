@@ -6,4 +6,4 @@ entry = "src"
 license = "Apache-2.0"
 
 [dependencies]
-smart_http = { path = "../.." }
+smart_http = { path = "../..", features = [] }

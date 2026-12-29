@@ -67,6 +67,7 @@ typedef struct {
     const char *req_buf;
     size_t req_len;
     uint64_t *start_ns_ptr;
+    uint64_t warmup_ns;
     uint64_t duration_ns;
 
     pthread_mutex_t *gate_mu;
@@ -244,9 +245,11 @@ static int conn_parse_responses(Conn *c, WorkerArgs *wa, uint64_t now, int *batc
         }
 
         if (c->resp_in_batch >= wa->pipeline) {
-            uint64_t lat_us = (now > c->batch_start_ns) ? ((now - c->batch_start_ns) / 1000ULL) : 0;
-            wa->hist[hist_bin(lat_us)]++;
-            wa->lat_count++;
+            if (*wa->start_ns_ptr > 0 && c->batch_start_ns >= *wa->start_ns_ptr) {
+                uint64_t lat_us = (now > c->batch_start_ns) ? ((now - c->batch_start_ns) / 1000ULL) : 0;
+                wa->hist[hist_bin(lat_us)]++;
+                wa->lat_count++;
+            }
             c->resp_in_batch = 0;
             c->write_off = 0;
             *batch_done = 1;
@@ -255,9 +258,11 @@ static int conn_parse_responses(Conn *c, WorkerArgs *wa, uint64_t now, int *batc
             }
         } else if (is_close) {
             /* Server closed keep-alive mid-pipeline (e.g. maxKeepAliveRequests reached) */
-            uint64_t lat_us = (now > c->batch_start_ns) ? ((now - c->batch_start_ns) / 1000ULL) : 0;
-            wa->hist[hist_bin(lat_us)]++;
-            wa->lat_count++;
+            if (*wa->start_ns_ptr > 0 && c->batch_start_ns >= *wa->start_ns_ptr) {
+                uint64_t lat_us = (now > c->batch_start_ns) ? ((now - c->batch_start_ns) / 1000ULL) : 0;
+                wa->hist[hist_bin(lat_us)]++;
+                wa->lat_count++;
+            }
             break;
         }
     }
@@ -299,6 +304,193 @@ static void *worker_main(void *arg) {
         conns[i].fd = -1;
     }
 
+    /*
+     * When warmup_ns > 0, connect all keep-alive sockets in paced batches first
+     * so we don't overflow low listen backlogs (e.g. macOS kern.ipc.somaxconn=128),
+     * warm up on those exact established sockets, then reset counters at t=0.
+     */
+    int warmup_active = (wa->warmup_ns > 0);
+    int connected_started = 0;
+    struct kevent events[256];
+    struct timespec ts;
+
+    if (warmup_active) {
+        const int batch_sz = 16; /* gentle per-thread connect wave to stay under somaxconn=128 */
+        while (connected_started < wa->conns) {
+            int limit = connected_started + batch_sz;
+            if (limit > wa->conns) limit = wa->conns;
+            for (int i = connected_started; i < limit; i++) {
+                if (conn_start_connect(&conns[i], kq, &addr) < 0) {
+                    /* Retry once after brief yield during setup */
+                    usleep(2000);
+                    (void)conn_start_connect(&conns[i], kq, &addr);
+                }
+            }
+            connected_started = limit;
+            /* Pump kqueue briefly so this wave completes handshake before next wave */
+            uint64_t pump_until = now_ns() + 15000000ULL;
+            while (now_ns() < pump_until) {
+                int all_connected = 1;
+                for (int i = 0; i < connected_started; i++) {
+                    if (conns[i].fd < 0 || conns[i].connecting) {
+                        all_connected = 0;
+                        break;
+                    }
+                }
+                if (all_connected) break;
+                ts.tv_sec = 0;
+                ts.tv_nsec = 2000000L;
+                int nev = kevent(kq, NULL, 0, events, 256, &ts);
+                uint64_t now = now_ns();
+                for (int i = 0; i < nev; i++) {
+                    Conn *c = (Conn *)events[i].udata;
+                    if (!c || c->fd < 0) continue;
+                    if (events[i].flags & EV_ERROR) {
+                        conn_start_connect(c, kq, &addr);
+                        continue;
+                    }
+                    if (events[i].filter == EVFILT_WRITE) {
+                        if (c->connecting) {
+                            int soerr = 0;
+                            socklen_t slen = sizeof(soerr);
+                            if (getsockopt(c->fd, SOL_SOCKET, SO_ERROR, &soerr, &slen) < 0 || soerr != 0) {
+                                conn_start_connect(c, kq, &addr);
+                                continue;
+                            }
+                            c->connecting = 0;
+                        }
+                        if (c->write_off < wa->req_len && c->resp_in_batch == 0) {
+                            if (conn_try_write(c, kq, wa, now) < 0) {
+                                conn_start_connect(c, kq, &addr);
+                                continue;
+                            }
+                        } else if (c->write_armed) {
+                            struct kevent ev;
+                            EV_SET(&ev, c->fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
+                            kevent(kq, &ev, 1, NULL, 0, NULL);
+                            c->write_armed = 0;
+                        }
+                    } else if (events[i].filter == EVFILT_READ) {
+                        while (c->rlen < RBUF_CAP) {
+                            ssize_t n = read(c->fd, c->rbuf + c->rlen, RBUF_CAP - c->rlen);
+                            if (n > 0) {
+                                c->rlen += (size_t)n;
+                                int batch_done = 0;
+                                int pr = conn_parse_responses(c, wa, now, &batch_done);
+                                if (pr != 0) {
+                                    conn_start_connect(c, kq, &addr);
+                                    break;
+                                }
+                                if (batch_done) {
+                                    if (conn_try_write(c, kq, wa, now) < 0) {
+                                        conn_start_connect(c, kq, &addr);
+                                        break;
+                                    }
+                                }
+                            } else if (n == 0) {
+                                conn_start_connect(c, kq, &addr);
+                                break;
+                            } else if (errno == EINTR) {
+                                continue;
+                            } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                                break;
+                            } else {
+                                conn_start_connect(c, kq, &addr);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            usleep(1000);
+        }
+
+        /* Run warmup window on established sockets */
+        uint64_t warmup_end_ns = now_ns() + wa->warmup_ns;
+        while (now_ns() < warmup_end_ns) {
+            uint64_t now = now_ns();
+            uint64_t rem_ns = warmup_end_ns - now;
+            if (rem_ns > 50000000ULL) rem_ns = 50000000ULL;
+            ts.tv_sec = (time_t)(rem_ns / 1000000000ULL);
+            ts.tv_nsec = (long)(rem_ns % 1000000000ULL);
+
+            int nev = kevent(kq, NULL, 0, events, 256, &ts);
+            now = now_ns();
+            if (nev < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            for (int i = 0; i < nev; i++) {
+                Conn *c = (Conn *)events[i].udata;
+                if (!c || c->fd < 0) continue;
+                if (events[i].flags & EV_ERROR) {
+                    conn_start_connect(c, kq, &addr);
+                    continue;
+                }
+                if (events[i].filter == EVFILT_WRITE) {
+                    if (c->connecting) {
+                        int soerr = 0;
+                        socklen_t slen = sizeof(soerr);
+                        if (getsockopt(c->fd, SOL_SOCKET, SO_ERROR, &soerr, &slen) < 0 || soerr != 0) {
+                            conn_start_connect(c, kq, &addr);
+                            continue;
+                        }
+                        c->connecting = 0;
+                    }
+                    if (c->write_off < wa->req_len && c->resp_in_batch == 0) {
+                        if (conn_try_write(c, kq, wa, now) < 0) {
+                            conn_start_connect(c, kq, &addr);
+                            continue;
+                        }
+                    } else if (c->write_armed) {
+                        struct kevent ev;
+                        EV_SET(&ev, c->fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
+                        kevent(kq, &ev, 1, NULL, 0, NULL);
+                        c->write_armed = 0;
+                    }
+                } else if (events[i].filter == EVFILT_READ) {
+                    while (c->rlen < RBUF_CAP) {
+                        ssize_t n = read(c->fd, c->rbuf + c->rlen, RBUF_CAP - c->rlen);
+                        if (n > 0) {
+                            c->rlen += (size_t)n;
+                            int batch_done = 0;
+                            int pr = conn_parse_responses(c, wa, now, &batch_done);
+                            if (pr != 0) {
+                                conn_start_connect(c, kq, &addr);
+                                break;
+                            }
+                            if (batch_done) {
+                                if (conn_try_write(c, kq, wa, now) < 0) {
+                                    conn_start_connect(c, kq, &addr);
+                                    break;
+                                }
+                            }
+                        } else if (n == 0) {
+                            conn_start_connect(c, kq, &addr);
+                            break;
+                        } else if (errno == EINTR) {
+                            continue;
+                        } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                            break;
+                        } else {
+                            conn_start_connect(c, kq, &addr);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        /* Reset all counters before synchronized measurement gate */
+        wa->ok_reqs = 0;
+        wa->err_io = 0;
+        wa->err_status = 0;
+        wa->reconnects = 0;
+        wa->bytes_rx = 0;
+        wa->lat_count = 0;
+        memset(wa->hist, 0, sizeof(wa->hist));
+    }
+
     /* Synchronize all threads at start gate */
     pthread_mutex_lock(wa->gate_mu);
     (*wa->ready_count)++;
@@ -315,14 +507,13 @@ static void *worker_main(void *arg) {
 
     uint64_t end_ns = *wa->start_ns_ptr + wa->duration_ns;
 
-    for (int i = 0; i < wa->conns; i++) {
-        if (conn_start_connect(&conns[i], kq, &addr) < 0) {
-            wa->err_io++;
+    if (!warmup_active) {
+        for (int i = 0; i < wa->conns; i++) {
+            if (conn_start_connect(&conns[i], kq, &addr) < 0) {
+                wa->err_io++;
+            }
         }
     }
-
-    struct kevent events[128];
-    struct timespec ts;
 
     while (1) {
         uint64_t now = now_ns();
@@ -332,7 +523,7 @@ static void *worker_main(void *arg) {
         ts.tv_sec = (time_t)(rem_ns / 1000000000ULL);
         ts.tv_nsec = (long)(rem_ns % 1000000000ULL);
 
-        int nev = kevent(kq, NULL, 0, events, 128, &ts);
+        int nev = kevent(kq, NULL, 0, events, 256, &ts);
         now = now_ns();
         if (nev < 0) {
             if (errno == EINTR) continue;
@@ -461,6 +652,7 @@ int main(int argc, char **argv) {
     int threads = 4;
     int conns = 64;
     int duration_s = 5;
+    int warmup_s = 0;
     int pipeline = 1;
 
     for (int i = 1; i < argc; i++) {
@@ -470,9 +662,10 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "-t") == 0 && i + 1 < argc) threads = atoi(argv[++i]);
         else if (strcmp(argv[i], "-c") == 0 && i + 1 < argc) conns = atoi(argv[++i]);
         else if (strcmp(argv[i], "-d") == 0 && i + 1 < argc) duration_s = atoi(argv[++i]);
+        else if (strcmp(argv[i], "-w") == 0 && i + 1 < argc) warmup_s = atoi(argv[++i]);
         else if (strcmp(argv[i], "-p") == 0 && i + 1 < argc) pipeline = atoi(argv[++i]);
         else {
-            fprintf(stderr, "Usage: %s -host 127.0.0.1 -port P -path /ping -t T -c C -d S -p P\n", argv[0]);
+            fprintf(stderr, "Usage: %s -host 127.0.0.1 -port P -path /ping -t T -c C -w W -d S -p P\n", argv[0]);
             return 2;
         }
     }
@@ -482,6 +675,7 @@ int main(int argc, char **argv) {
     if (pipeline < 1) pipeline = 1;
     if (pipeline > 64) pipeline = 64;
     if (duration_s < 1) duration_s = 1;
+    if (warmup_s < 0) warmup_s = 0;
 
     char single_req[512];
     int slen = snprintf(single_req, sizeof(single_req),
@@ -515,6 +709,7 @@ int main(int argc, char **argv) {
         args[i].req_buf = req_buf;
         args[i].req_len = batch_len;
         args[i].start_ns_ptr = &start_ns;
+        args[i].warmup_ns = (uint64_t)warmup_s * 1000000000ULL;
         args[i].duration_ns = (uint64_t)duration_s * 1000000000ULL;
         args[i].gate_mu = &gate_mu;
         args[i].gate_cv = &gate_cv;

@@ -169,6 +169,14 @@ pub struct SendFileSpec {
 	pub count: I64
 }
 
+/// Compact pointer-free byte span into `RequestCtx.rawHead` for zero-alloc header indexing.
+struct HeaderSpan {
+	nameOff: I32
+	nameLen: I32
+	valOff: I32
+	valLen: I32
+}
+
 /// Explicitly overwrites every byte of `buf` with `0u8` and clears its length.
 ///
 /// Returns the number of bytes overwritten.
@@ -204,41 +212,48 @@ pub fun ConstantTimeTokenEqual(a: String, b: String) -> Bool {
 	diff == 0u8
 }
 
-/// Returns `true` when `name` is a security-sensitive HTTP header whose bytes should be audited/zeroized.
-pub fun IsSensitiveHeaderName(name: String) -> Bool {
-	let n = name.Len()
+/// Zero-alloc `@NoGC` check whether raw header name bytes represent a security-sensitive header.
+@NoGC
+fun IsSensitiveHeaderBytes(raw: Slice[U8]) -> Bool {
+	let n = raw.Len()
 	if n == 6 {
-		let b0 = name.ByteAt(0)
-		return (b0 == b'c' || b0 == b'C') && bytes.AsciiEqualFold(name, "cookie")
+		let b0 = raw[0]
+		return (b0 == b'c' || b0 == b'C') && SliceEqFoldLower(raw, b"cookie")
 	}
 	if n == 9 {
-		let b0 = name.ByteAt(0)
-		return (b0 == b'x' || b0 == b'X') && bytes.AsciiEqualFold(name, "x-api-key")
+		let b0 = raw[0]
+		return (b0 == b'x' || b0 == b'X') && SliceEqFoldLower(raw, b"x-api-key")
 	}
 	if n == 10 {
-		let b0 = name.ByteAt(0)
-		return (b0 == b's' || b0 == b'S') && bytes.AsciiEqualFold(name, "set-cookie")
+		let b0 = raw[0]
+		return (b0 == b's' || b0 == b'S') && SliceEqFoldLower(raw, b"set-cookie")
 	}
 	if n == 12 {
-		let b0 = name.ByteAt(0)
+		let b0 = raw[0]
 		if b0 != b'x' && b0 != b'X' {
 			return false
 		}
-		return bytes.AsciiEqualFold(name, "x-auth-token") ||
-			bytes.AsciiEqualFold(name, "x-csrf-token") || bytes.AsciiEqualFold(name, "x-session-id")
+		return SliceEqFoldLower(raw, b"x-auth-token") || SliceEqFoldLower(raw, b"x-csrf-token") ||
+			SliceEqFoldLower(raw, b"x-session-id")
 	}
 	if n == 13 {
-		let b0 = name.ByteAt(0)
-		return (b0 == b'a' || b0 == b'A') && bytes.AsciiEqualFold(name, "authorization")
+		let b0 = raw[0]
+		return (b0 == b'a' || b0 == b'A') && SliceEqFoldLower(raw, b"authorization")
 	}
 	if n == 19 {
-		let b0 = name.ByteAt(0)
-		return (b0 == b'p' || b0 == b'P') && bytes.AsciiEqualFold(name, "proxy-authorization")
+		let b0 = raw[0]
+		return (b0 == b'p' || b0 == b'P') && SliceEqFoldLower(raw, b"proxy-authorization")
 	}
 	false
 }
 
+/// Returns `true` when `name` is a security-sensitive HTTP header whose bytes should be audited/zeroized.
+pub fun IsSensitiveHeaderName(name: String) -> Bool {
+	IsSensitiveHeaderBytes(name.Bytes())
+}
+
 const MAX_RETAINED_BUF_CAP: I64 = 65_536
+const MAX_RETAINED_HEAD_CAP: I64 = 8_192
 
 /// Reusable per-connection / pooled HTTP request and response context with guaranteed zero-leak reset.
 pub struct RequestCtx {
@@ -258,6 +273,20 @@ pub struct RequestCtx {
 	remoteAddr: String
 	isTls: Bool
 	peerSubject: String
+	// Compact reusable raw head storage + pointer-free spans (zero per-header String allocs on hot path).
+	rawHead: List[U8] = List[U8].New()
+	rawHeaders: List[HeaderSpan] = List[HeaderSpan].New()
+	rawHeadHasSensitive: Bool = false
+	rawTargetOff: I32 = 0i32
+	rawTargetLen: I32 = 0i32
+	pathOff: I32 = 0i32
+	pathLen: I32 = 0i32
+	queryOff: I32 = 0i32
+	queryLen: I32 = 0i32
+	hostOff: I32 = 0i32
+	hostLen: I32 = 0i32
+	hasLazyQuery: Bool = false
+	hasLazyCookies: Bool = false
 	headers: List[HeaderEntry]
 	queryParams: List[KeyValue]
 	pathParams: List[KeyValue]
@@ -268,6 +297,8 @@ pub struct RequestCtx {
 	bodyTruncated: Bool
 	bodyStreamed: Bool
 	statusCode: I64
+	fastContentType: String = ""
+	fastRespText: String = ""
 	respHeaders: List[HeaderEntry]
 	invalidRespHeader: ?String = .None
 	respBodyBuf: List[U8]
@@ -282,7 +313,7 @@ pub struct RequestCtx {
 }
 
 def RequestCtx {
-	/// Allocates a new clean `RequestCtx` with reusable buffers and unique `ctxId`.
+	/// Allocates a new clean `RequestCtx` with lazy zero-overhead buffers and unique `ctxId`.
 	pub fun New(ctxId: I64) -> RequestCtx {
 		RequestCtx{
 			ctxId: ctxId
@@ -301,19 +332,34 @@ def RequestCtx {
 			remoteAddr: ""
 			isTls: false
 			peerSubject: ""
-			headers: List[HeaderEntry].WithCapacity(16)
-			queryParams: List[KeyValue].WithCapacity(8)
-			pathParams: List[KeyValue].WithCapacity(8)
-			cookies: List[KeyValue].WithCapacity(8)
+			rawHead: List[U8].New()
+			rawHeaders: List[HeaderSpan].New()
+			rawHeadHasSensitive: false
+			rawTargetOff: 0i32
+			rawTargetLen: 0i32
+			pathOff: 0i32
+			pathLen: 0i32
+			queryOff: 0i32
+			queryLen: 0i32
+			hostOff: 0i32
+			hostLen: 0i32
+			hasLazyQuery: false
+			hasLazyCookies: false
+			headers: List[HeaderEntry].New()
+			queryParams: List[KeyValue].New()
+			pathParams: List[KeyValue].New()
+			cookies: List[KeyValue].New()
 			trailers: List[HeaderEntry].New()
-			bodyBuf: List[U8].WithCapacity(1024)
-			sensitiveBuf: List[U8].WithCapacity(256)
+			bodyBuf: List[U8].New()
+			sensitiveBuf: List[U8].New()
 			bodyTruncated: false
 			bodyStreamed: false
 			statusCode: 200
-			respHeaders: List[HeaderEntry].WithCapacity(8)
+			fastContentType: ""
+			fastRespText: ""
+			respHeaders: List[HeaderEntry].New()
 			invalidRespHeader: .None
-			respBodyBuf: List[U8].WithCapacity(1024)
+			respBodyBuf: List[U8].New()
 			sendFile: .None
 			respChunked: false
 			respHandled: false
@@ -351,7 +397,7 @@ def RequestCtx {
 		self.requestSeq = requestSeq
 	}
 
-	/// Sets parsed request-line metadata (used by the parser).
+	/// Sets parsed request-line metadata (used by the parser or unit tests).
 	pub fun SetRequestLine(
 		var self,
 		method: HttpMethod,
@@ -365,19 +411,177 @@ def RequestCtx {
 		self.path = path
 		self.rawQuery = rawQuery
 		self.version = version
+		self.rawTargetOff = 0i32
+		self.rawTargetLen = 0i32
+		self.pathOff = 0i32
+		self.pathLen = 0i32
+		self.queryOff = 0i32
+		self.queryLen = 0i32
+		self.hasLazyQuery = false
 	}
 
-	/// Sets framing and keep-alive flags parsed from request headers.
-	pub fun SetFraming(var self, host: String, contentLength: I64, isChunked: Bool, keepAlive: Bool, hasUpgrade: Bool) {
-		self.host = host
+	/// Internal zero-alloc bulk head commit used by `ParseRequestHead`.
+	fun SetRawHeadSpans(
+		var self,
+		headBytes: Slice[U8],
+		method: HttpMethod,
+		version: HttpVersion,
+		rawTargetOff: I32,
+		rawTargetLen: I32,
+		pathOff: I32,
+		pathLen: I32,
+		pathFallback: String,
+		queryOff: I32,
+		queryLen: I32,
+		hostOff: I32,
+		hostLen: I32,
+		contentLength: I64,
+		isChunked: Bool,
+		keepAlive: Bool,
+		hasUpgrade: Bool,
+		hasSensitive: Bool,
+		hasCookies: Bool,
+	) {
+		self.rawHead.Clear()
+		if headBytes.Len() > 0 {
+			self.rawHead.AppendSlice(headBytes)
+		}
+		self.method = method
+		self.version = version
+		self.rawTarget = ""
+		self.path = pathFallback
+		self.rawQuery = ""
+		self.host = ""
+		self.rawTargetOff = rawTargetOff
+		self.rawTargetLen = rawTargetLen
+		self.pathOff = pathOff
+		self.pathLen = pathLen
+		self.queryOff = queryOff
+		self.queryLen = queryLen
+		self.hostOff = hostOff
+		self.hostLen = hostLen
+		self.hasLazyQuery = queryLen > 0i32
+		self.hasLazyCookies = hasCookies
+		self.rawHeadHasSensitive = hasSensitive
 		self.contentLength = contentLength
 		self.isChunked = isChunked
 		self.keepAlive = keepAlive
 		self.hasUpgradeHeader = hasUpgrade
 	}
 
+	/// Sets framing and keep-alive flags parsed from request headers.
+	pub fun SetFraming(var self, host: String, contentLength: I64, isChunked: Bool, keepAlive: Bool, hasUpgrade: Bool) {
+		self.host = host
+		self.hostOff = 0i32
+		self.hostLen = 0i32
+		self.contentLength = contentLength
+		self.isChunked = isChunked
+		self.keepAlive = keepAlive
+		self.hasUpgradeHeader = hasUpgrade
+	}
+
+	fun MaterializeRawHeaders(self) {
+		let n = self.rawHeaders.Len()
+		if n == 0 || self.headers.Len() > 0 {
+			return
+		}
+		let raw = self.rawHead.AsSlice()
+		var i: I64 = 0
+		for i < n {
+			let sp = self.rawHeaders[i]
+			let ns = sp.nameOff as I64
+			let ne = ns + sp.nameLen as I64
+			let vs = sp.valOff as I64
+			let ve = vs + sp.valLen as I64
+			self.headers.Push(HeaderEntry{
+				name: InternCommonHeaderName(raw[ns..ne])
+				value: String.FromBytes(raw[vs..ve])
+			})
+			i += 1
+		}
+	}
+
+	fun MaterializeLazyQuery(self) {
+		if !self.hasLazyQuery || self.queryParams.Len() > 0 || self.queryLen <= 0i32 {
+			return
+		}
+		let qs = self.queryOff as I64
+		let qe = qs + self.queryLen as I64
+		let q = self.rawHead.AsSlice()[qs..qe]
+		let n = q.Len()
+		var start: I64 = 0
+		var i: I64 = 0
+		for i <= n {
+			if i == n || q[i] == b'&' {
+				if i > start {
+					let seg = q[start..i]
+					let eq = FindByteInSlice(seg, b'=')
+					if eq >= 0 {
+						self.queryParams.Push(KeyValue{
+							key: String.FromBytes(seg[0..eq])
+							value: String.FromBytes(seg[eq + 1..seg.Len()])
+						})
+					} else {
+						self.queryParams.Push(KeyValue{ key: String.FromBytes(seg); value: "" })
+					}
+				}
+				start = i + 1
+			}
+			i += 1
+		}
+	}
+
+	fun MaterializeLazyCookies(self) {
+		if !self.hasLazyCookies || self.cookies.Len() > 0 {
+			return
+		}
+		let raw = self.rawHead.AsSlice()
+		let n = self.rawHeaders.Len()
+		var hi: I64 = 0
+		for hi < n {
+			let sp = self.rawHeaders[hi]
+			if sp.nameLen == 6i32 {
+				let ns = sp.nameOff as I64
+				if SliceEqFoldLower(raw[ns..ns + 6], b"cookie") {
+					let vs = sp.valOff as I64
+					let ve = vs + sp.valLen as I64
+					let cval = raw[vs..ve]
+					let cn = cval.Len()
+					var start: I64 = 0
+					var i: I64 = 0
+					for i <= cn {
+						if i == cn || cval[i] == b';' {
+							let .(ts, te) = TrimOwsRange(cval, start, i)
+							if te > ts {
+								let pair = cval[ts..te]
+								let eq = FindByteInSlice(pair, b'=')
+								if eq > 0 {
+									let .(ks, ke) = TrimOwsRange(pair, 0, eq)
+									let .(pvs, pve) = TrimOwsRange(pair, eq + 1, pair.Len())
+									if ke > ks {
+										self.cookies.Push(KeyValue{
+											key: String.FromBytes(pair[ks..ke])
+											value: String.FromBytes(pair[pvs..pve])
+										})
+									}
+								}
+							}
+							start = i + 1
+						}
+						i += 1
+					}
+				}
+			}
+			hi += 1
+		}
+	}
+
 	/// Appends a parsed request header and mirrors sensitive header bytes into the zeroized shadow buffer.
 	pub fun AddRequestHeader(var self, name: String, value: String) {
+		if self.headers.Len() == 0 && self.rawHeaders.Len() > 0 {
+			self.MaterializeRawHeaders()
+			self.rawHeaders.Clear()
+		}
 		self.headers.Push(HeaderEntry{ name: name; value: value })
 		if IsSensitiveHeaderName(name) {
 			bytes.AppendString(self.sensitiveBuf, name)
@@ -389,6 +593,10 @@ def RequestCtx {
 
 	/// Appends a parsed query parameter.
 	pub fun AddQueryParam(var self, key: String, value: String) {
+		if self.queryParams.Len() == 0 && self.hasLazyQuery {
+			self.MaterializeLazyQuery()
+			self.hasLazyQuery = false
+		}
 		self.queryParams.Push(KeyValue{ key: key; value: value })
 	}
 
@@ -399,6 +607,10 @@ def RequestCtx {
 
 	/// Appends a parsed cookie pair and mirrors its sensitive bytes into the zeroized shadow buffer.
 	pub fun AddCookie(var self, key: String, value: String) {
+		if self.cookies.Len() == 0 && self.hasLazyCookies {
+			self.MaterializeLazyCookies()
+			self.hasLazyCookies = false
+		}
 		self.cookies.Push(KeyValue{ key: key; value: value })
 		bytes.AppendString(self.sensitiveBuf, key)
 		self.sensitiveBuf.Push(b'=')
@@ -430,17 +642,48 @@ def RequestCtx {
 
 	/// Returns the raw request-target URI string.
 	pub fun RawTarget(self) -> String {
-		self.rawTarget
+		if self.rawTarget.Len() > 0 {
+			return self.rawTarget
+		}
+		if self.rawTargetLen > 0i32 {
+			let s = self.rawTargetOff as I64
+			return String.FromBytes(self.rawHead.AsSlice()[s..s + self.rawTargetLen as I64])
+		}
+		""
+	}
+
+	/// Returns a zero-allocation read-only byte slice of the parsed URI path (`@NoGC`).
+	@NoGC
+	pub fun PathBytes(self) -> Slice[U8] {
+		if self.pathLen > 0i32 {
+			let s = self.pathOff as I64
+			return self.rawHead.AsSlice()[s..s + self.pathLen as I64]
+		}
+		self.path.Bytes()
 	}
 
 	/// Returns the parsed URI path component (without query string).
 	pub fun Path(self) -> String {
-		self.path
+		if self.path.Len() > 0 {
+			return self.path
+		}
+		if self.pathLen > 0i32 {
+			let s = self.pathOff as I64
+			return String.FromBytes(self.rawHead.AsSlice()[s..s + self.pathLen as I64])
+		}
+		""
 	}
 
 	/// Returns the raw query string (without leading `?`).
 	pub fun RawQuery(self) -> String {
-		self.rawQuery
+		if self.rawQuery.Len() > 0 {
+			return self.rawQuery
+		}
+		if self.queryLen > 0i32 {
+			let s = self.queryOff as I64
+			return String.FromBytes(self.rawHead.AsSlice()[s..s + self.queryLen as I64])
+		}
+		""
 	}
 
 	/// Returns the HTTP version (`Http10` or `Http11`).
@@ -451,7 +694,14 @@ def RequestCtx {
 
 	/// Returns the validated `Host` header value.
 	pub fun Host(self) -> String {
-		self.host
+		if self.host.Len() > 0 {
+			return self.host
+		}
+		if self.hostLen > 0i32 {
+			let s = self.hostOff as I64
+			return String.FromBytes(self.rawHead.AsSlice()[s..s + self.hostLen as I64])
+		}
+		""
 	}
 
 	/// Returns the parsed `Content-Length` (`-1` if absent).
@@ -496,10 +746,33 @@ def RequestCtx {
 
 	/// Looks up the first request header matching `name` (ASCII case-insensitive).
 	pub fun Header(self, name: String) -> ?String {
+		let hLen = self.headers.Len()
+		if hLen > 0 {
+			var i: I64 = 0
+			for i < hLen {
+				if bytes.AsciiEqualFold(self.headers[i].name, name) {
+					return .Some(self.headers[i].value)
+				}
+				i += 1
+			}
+			return .None
+		}
+		let rLen = self.rawHeaders.Len()
+		if rLen == 0 {
+			return .None
+		}
+		let nb = name.Bytes()
+		let nlen = nb.Len()
+		let raw = self.rawHead.AsSlice()
 		var i: I64 = 0
-		for i < self.headers.Len() {
-			if bytes.AsciiEqualFold(self.headers[i].name, name) {
-				return .Some(self.headers[i].value)
+		for i < rLen {
+			let sp = self.rawHeaders[i]
+			if sp.nameLen as I64 == nlen {
+				let ns = sp.nameOff as I64
+				if SliceEqFoldBytes(raw[ns..ns + nlen], nb) {
+					let vs = sp.valOff as I64
+					return .Some(String.FromBytes(raw[vs..vs + sp.valLen as I64]))
+				}
 			}
 			i += 1
 		}
@@ -509,10 +782,33 @@ def RequestCtx {
 	/// Returns all request header values matching `name` (ASCII case-insensitive).
 	pub fun HeaderValues(self, name: String) -> List[String] {
 		let out = List[String].New()
+		let hLen = self.headers.Len()
+		if hLen > 0 {
+			var i: I64 = 0
+			for i < hLen {
+				if bytes.AsciiEqualFold(self.headers[i].name, name) {
+					out.Push(self.headers[i].value)
+				}
+				i += 1
+			}
+			return out
+		}
+		let rLen = self.rawHeaders.Len()
+		if rLen == 0 {
+			return out
+		}
+		let nb = name.Bytes()
+		let nlen = nb.Len()
+		let raw = self.rawHead.AsSlice()
 		var i: I64 = 0
-		for i < self.headers.Len() {
-			if bytes.AsciiEqualFold(self.headers[i].name, name) {
-				out.Push(self.headers[i].value)
+		for i < rLen {
+			let sp = self.rawHeaders[i]
+			if sp.nameLen as I64 == nlen {
+				let ns = sp.nameOff as I64
+				if SliceEqFoldBytes(raw[ns..ns + nlen], nb) {
+					let vs = sp.valOff as I64
+					out.Push(String.FromBytes(raw[vs..vs + sp.valLen as I64]))
+				}
 			}
 			i += 1
 		}
@@ -521,15 +817,48 @@ def RequestCtx {
 
 	/// Returns the slice view of all parsed request headers.
 	pub fun Headers(self) -> Slice[HeaderEntry] {
+		if self.headers.Len() == 0 && self.rawHeaders.Len() > 0 {
+			self.MaterializeRawHeaders()
+		}
 		self.headers.AsSlice()
 	}
 
 	/// Looks up the first query parameter matching `key`.
 	pub fun Query(self, key: String) -> ?String {
+		let qLen = self.queryParams.Len()
+		if qLen > 0 {
+			var i: I64 = 0
+			for i < qLen {
+				if self.queryParams[i].key == key {
+					return .Some(self.queryParams[i].value)
+				}
+				i += 1
+			}
+			return .None
+		}
+		if !self.hasLazyQuery || self.queryLen <= 0i32 {
+			return .None
+		}
+		let kb = key.Bytes()
+		let qs = self.queryOff as I64
+		let q = self.rawHead.AsSlice()[qs..qs + self.queryLen as I64]
+		let n = q.Len()
+		var start: I64 = 0
 		var i: I64 = 0
-		for i < self.queryParams.Len() {
-			if self.queryParams[i].key == key {
-				return .Some(self.queryParams[i].value)
+		for i <= n {
+			if i == n || q[i] == b'&' {
+				if i > start {
+					let seg = q[start..i]
+					let eq = FindByteInSlice(seg, b'=')
+					if eq >= 0 {
+						if SliceEqExact(seg[0..eq], kb) {
+							return .Some(String.FromBytes(seg[eq + 1..seg.Len()]))
+						}
+					} else if SliceEqExact(seg, kb) {
+						return .Some("")
+					}
+				}
+				start = i + 1
 			}
 			i += 1
 		}
@@ -538,6 +867,9 @@ def RequestCtx {
 
 	/// Returns all parsed query parameters.
 	pub fun QueryParams(self) -> Slice[KeyValue] {
+		if self.queryParams.Len() == 0 && self.hasLazyQuery {
+			self.MaterializeLazyQuery()
+		}
 		self.queryParams.AsSlice()
 	}
 
@@ -560,18 +892,64 @@ def RequestCtx {
 
 	/// Looks up a request cookie by name.
 	pub fun Cookie(self, name: String) -> ?String {
-		var i: I64 = 0
-		for i < self.cookies.Len() {
-			if self.cookies[i].key == name {
-				return .Some(self.cookies[i].value)
+		let cLen = self.cookies.Len()
+		if cLen > 0 {
+			var i: I64 = 0
+			for i < cLen {
+				if self.cookies[i].key == name {
+					return .Some(self.cookies[i].value)
+				}
+				i += 1
 			}
-			i += 1
+			return .None
+		}
+		if !self.hasLazyCookies {
+			return .None
+		}
+		let nb = name.Bytes()
+		let raw = self.rawHead.AsSlice()
+		let rLen = self.rawHeaders.Len()
+		var hi: I64 = 0
+		for hi < rLen {
+			let sp = self.rawHeaders[hi]
+			if sp.nameLen == 6i32 {
+				let ns = sp.nameOff as I64
+				if SliceEqFoldLower(raw[ns..ns + 6], b"cookie") {
+					let vs = sp.valOff as I64
+					let cval = raw[vs..vs + sp.valLen as I64]
+					let cn = cval.Len()
+					var start: I64 = 0
+					var i: I64 = 0
+					for i <= cn {
+						if i == cn || cval[i] == b';' {
+							let .(ts, te) = TrimOwsRange(cval, start, i)
+							if te > ts {
+								let pair = cval[ts..te]
+								let eq = FindByteInSlice(pair, b'=')
+								if eq > 0 {
+									let .(ks, ke) = TrimOwsRange(pair, 0, eq)
+									if ke > ks && SliceEqExact(pair[ks..ke], nb) {
+										let .(pvs, pve) = TrimOwsRange(pair, eq + 1, pair.Len())
+										return .Some(String.FromBytes(pair[pvs..pve]))
+									}
+								}
+							}
+							start = i + 1
+						}
+						i += 1
+					}
+				}
+			}
+			hi += 1
 		}
 		.None
 	}
 
 	/// Returns all parsed request cookies.
 	pub fun Cookies(self) -> Slice[KeyValue] {
+		if self.cookies.Len() == 0 && self.hasLazyCookies {
+			self.MaterializeLazyCookies()
+		}
 		self.cookies.AsSlice()
 	}
 
@@ -620,6 +998,15 @@ def RequestCtx {
 		self.statusCode
 	}
 
+	fun FlushFastContentType(var self) {
+		if self.fastContentType.Len() > 0 {
+			if self.respHeaders.Len() == 0 {
+				self.respHeaders.Push(HeaderEntry{ name: "Content-Type"; value: self.fastContentType })
+			}
+			self.fastContentType = ""
+		}
+	}
+
 	/// Sets or replaces a response header (ASCII case-insensitive replacement).
 	///
 	/// Rejects response-splitting / CRLF / NUL / invalid header names or values immediately:
@@ -636,6 +1023,7 @@ def RequestCtx {
 			bytes.AppendString(self.sensitiveBuf, value)
 			self.sensitiveBuf.Push(0u8)
 		}
+		self.FlushFastContentType()
 		var i: I64 = 0
 		for i < self.respHeaders.Len() {
 			if bytes.AsciiEqualFold(self.respHeaders[i].name, name) {
@@ -672,6 +1060,7 @@ def RequestCtx {
 			bytes.AppendString(self.sensitiveBuf, value)
 			self.sensitiveBuf.Push(0u8)
 		}
+		self.FlushFastContentType()
 		self.respHeaders.Push(HeaderEntry{ name: name; value: value })
 	}
 
@@ -695,6 +1084,12 @@ def RequestCtx {
 
 	/// Looks up a response header by name (ASCII case-insensitive).
 	pub fun RespHeader(self, name: String) -> ?String {
+		if self.respHeaders.Len() == 0 && self.fastContentType.Len() > 0 {
+			if name.Len() == 12 && bytes.AsciiEqualFold(name, "content-type") {
+				return .Some(self.fastContentType)
+			}
+			return .None
+		}
 		var i: I64 = 0
 		for i < self.respHeaders.Len() {
 			if bytes.AsciiEqualFold(self.respHeaders[i].name, name) {
@@ -707,6 +1102,9 @@ def RequestCtx {
 
 	/// Returns all queued response headers.
 	pub fun RespHeaders(self) -> Slice[HeaderEntry] {
+		if self.respHeaders.Len() == 0 && self.fastContentType.Len() > 0 {
+			self.respHeaders.Push(HeaderEntry{ name: "Content-Type"; value: self.fastContentType })
+		}
 		self.respHeaders.AsSlice()
 	}
 
@@ -718,6 +1116,10 @@ def RequestCtx {
 	/// Appends bytes to the response body buffer.
 	pub fun WriteBytes(var self, data: Slice[U8]) {
 		self.respHandled = true
+		if self.fastRespText.Len() > 0 {
+			bytes.AppendString(self.respBodyBuf, self.fastRespText)
+			self.fastRespText = ""
+		}
 		if data.Len() > 0 {
 			bytes.AppendSlice(self.respBodyBuf, data)
 		}
@@ -726,6 +1128,10 @@ def RequestCtx {
 	/// Appends a UTF-8 string to the response body buffer.
 	pub fun WriteString(var self, text: String) {
 		self.respHandled = true
+		if self.fastRespText.Len() > 0 {
+			bytes.AppendString(self.respBodyBuf, self.fastRespText)
+			self.fastRespText = ""
+		}
 		if text.Len() > 0 {
 			bytes.AppendString(self.respBodyBuf, text)
 		}
@@ -735,9 +1141,10 @@ def RequestCtx {
 	fun SetKnownSafeContentType(var self, contentType: String) {
 		let n = self.respHeaders.Len()
 		if n == 0 {
-			self.respHeaders.Push(HeaderEntry{ name: "Content-Type"; value: contentType })
+			self.fastContentType = contentType
 			return
 		}
+		self.fastContentType = ""
 		var i: I64 = 0
 		for i < n {
 			if self.respHeaders[i].name.Len() == 12 &&
@@ -750,7 +1157,7 @@ def RequestCtx {
 		self.respHeaders.Push(HeaderEntry{ name: "Content-Type"; value: contentType })
 	}
 
-	/// Writes a `text/plain; charset=utf-8` response with status `code`.
+	/// Writes a `text/plain; charset=utf-8` response with status `code` (zero allocs on hot path).
 	pub fun Text(var self, code: I64, text: String) {
 		self.sendFile = .None
 		self.statusCode = code
@@ -759,12 +1166,10 @@ def RequestCtx {
 		if self.respBodyBuf.Len() > 0 {
 			self.respBodyBuf.Clear()
 		}
-		if text.Len() > 0 {
-			self.respBodyBuf.AppendSlice(text.Bytes())
-		}
+		self.fastRespText = text
 	}
 
-	/// Writes an `application/json; charset=utf-8` response with status `code`.
+	/// Writes an `application/json; charset=utf-8` response with status `code` (zero allocs on hot path).
 	pub fun Json(var self, code: I64, jsonText: String) {
 		self.sendFile = .None
 		self.statusCode = code
@@ -773,14 +1178,13 @@ def RequestCtx {
 		if self.respBodyBuf.Len() > 0 {
 			self.respBodyBuf.Clear()
 		}
-		if jsonText.Len() > 0 {
-			self.respBodyBuf.AppendSlice(jsonText.Bytes())
-		}
+		self.fastRespText = jsonText
 	}
 
 	/// Writes raw `data` with `contentType` and status `code`.
 	pub fun Bytes(var self, code: I64, contentType: String, data: Slice[U8]) {
 		self.sendFile = .None
+		self.fastRespText = ""
 		self.SetStatus(code)
 		self.SetContentType(contentType)
 		self.respBodyBuf.Clear()
@@ -831,6 +1235,7 @@ def RequestCtx {
 		if contentType.Len() > 0 {
 			self.SetContentType(contentType)
 		}
+		self.fastRespText = ""
 		self.respBodyBuf.Clear()
 		self.sendFile = .Some(SendFileSpec{ path: path; offset: offset; count: effectiveCount })
 		self.respHandled = true
@@ -843,13 +1248,24 @@ def RequestCtx {
 	}
 
 	/// Returns a read-only slice view of the queued response body bytes.
+	@NoGC
 	pub fun RespBody(self) -> Slice[U8] {
+		if self.respBodyBuf.Len() == 0 && self.fastRespText.Len() > 0 {
+			return self.fastRespText.Bytes()
+		}
 		self.respBodyBuf.AsSlice()
 	}
 
 	/// Transfers ownership of the queued response body buffer with zero copying so callers can
 	/// submit `[headers, body]` directly via vectored I/O without concatenating large bodies.
 	pub fun TakeRespBody(var self) -> List[U8] {
+		if self.respBodyBuf.Len() == 0 && self.fastRespText.Len() > 0 {
+			let b = self.fastRespText.Bytes()
+			let out = List[U8].WithCapacity(b.Len())
+			out.AppendSlice(b)
+			self.fastRespText = ""
+			return out
+		}
 		let taken = self.respBodyBuf
 		self.respBodyBuf = List[U8].New()
 		taken
@@ -921,26 +1337,54 @@ def RequestCtx {
 	/// Guaranteed to leave zero state from any prior request before pool reuse (Gate 3).
 	pub fun Reset(var self) -> I64 {
 		var zeroed: I64 = 0
-		zeroed += ZeroizeBytes(self.bodyBuf)
-		zeroed += ZeroizeBytes(self.sensitiveBuf)
-		zeroed += ZeroizeBytes(self.respBodyBuf)
+		if self.bodyBuf.Len() > 0 {
+			zeroed += ZeroizeBytes(self.bodyBuf)
+		}
+		if self.sensitiveBuf.Len() > 0 {
+			zeroed += ZeroizeBytes(self.sensitiveBuf)
+		}
+		if self.respBodyBuf.Len() > 0 {
+			zeroed += ZeroizeBytes(self.respBodyBuf)
+		}
+		if self.rawHeadHasSensitive {
+			zeroed += ZeroizeBytes(self.rawHead)
+			self.rawHeadHasSensitive = false
+		} else if self.rawHead.Len() > 0 {
+			self.rawHead.Clear()
+		}
 
 		// Release oversized backing arrays so one large request never pins huge RAM in the pool.
+		if self.rawHead.Cap() > MAX_RETAINED_HEAD_CAP {
+			self.rawHead = List[U8].New()
+		}
 		if self.bodyBuf.Cap() > MAX_RETAINED_BUF_CAP {
-			self.bodyBuf = List[U8].WithCapacity(1024)
+			self.bodyBuf = List[U8].New()
 		}
 		if self.sensitiveBuf.Cap() > MAX_RETAINED_BUF_CAP {
-			self.sensitiveBuf = List[U8].WithCapacity(256)
+			self.sensitiveBuf = List[U8].New()
 		}
 		if self.respBodyBuf.Cap() > MAX_RETAINED_BUF_CAP {
-			self.respBodyBuf = List[U8].WithCapacity(1024)
+			self.respBodyBuf = List[U8].New()
 		}
 
-		// Explicitly overwrite every slot before clearing so no stale string reference lingers.
-		let emptyHdr = HeaderEntry{ name: ""; value: "" }
-		let emptyKv = KeyValue{ key: ""; value: "" }
+		if self.rawHeaders.Len() > 0 {
+			self.rawHeaders.Clear()
+		}
+		self.rawTargetOff = 0i32
+		self.rawTargetLen = 0i32
+		self.pathOff = 0i32
+		self.pathLen = 0i32
+		self.queryOff = 0i32
+		self.queryLen = 0i32
+		self.hostOff = 0i32
+		self.hostLen = 0i32
+		self.hasLazyQuery = false
+		self.hasLazyCookies = false
+
+		// Explicitly overwrite every materialized slot before clearing so no stale string reference lingers.
 		let hLen = self.headers.Len()
 		if hLen > 0 {
+			let emptyHdr = HeaderEntry{ name: ""; value: "" }
 			var i: I64 = 0
 			for i < hLen {
 				self.headers.Set(i, emptyHdr)
@@ -951,6 +1395,7 @@ def RequestCtx {
 
 		let qLen = self.queryParams.Len()
 		if qLen > 0 {
+			let emptyKv = KeyValue{ key: ""; value: "" }
 			var i: I64 = 0
 			for i < qLen {
 				self.queryParams.Set(i, emptyKv)
@@ -961,6 +1406,7 @@ def RequestCtx {
 
 		let pLen = self.pathParams.Len()
 		if pLen > 0 {
+			let emptyKv = KeyValue{ key: ""; value: "" }
 			var i: I64 = 0
 			for i < pLen {
 				self.pathParams.Set(i, emptyKv)
@@ -971,6 +1417,7 @@ def RequestCtx {
 
 		let cLen = self.cookies.Len()
 		if cLen > 0 {
+			let emptyKv = KeyValue{ key: ""; value: "" }
 			var i: I64 = 0
 			for i < cLen {
 				self.cookies.Set(i, emptyKv)
@@ -981,6 +1428,7 @@ def RequestCtx {
 
 		let tLen = self.trailers.Len()
 		if tLen > 0 {
+			let emptyHdr = HeaderEntry{ name: ""; value: "" }
 			var i: I64 = 0
 			for i < tLen {
 				self.trailers.Set(i, emptyHdr)
@@ -991,6 +1439,7 @@ def RequestCtx {
 
 		let rhLen = self.respHeaders.Len()
 		if rhLen > 0 {
+			let emptyHdr = HeaderEntry{ name: ""; value: "" }
 			var i: I64 = 0
 			for i < rhLen {
 				self.respHeaders.Set(i, emptyHdr)
@@ -1024,6 +1473,8 @@ def RequestCtx {
 		self.bodyTruncated = false
 		self.bodyStreamed = false
 		self.statusCode = 200
+		self.fastContentType = ""
+		self.fastRespText = ""
 		self.invalidRespHeader = .None
 		self.sendFile = .None
 		self.respChunked = false
@@ -1038,9 +1489,13 @@ def RequestCtx {
 
 	/// Audits that every buffer, collection, and sensitive field is completely clean.
 	pub fun AuditZeroized(self) -> Bool {
-		self.headers.Len() == 0 && self.queryParams.Len() == 0 && self.pathParams.Len() == 0 &&
+		self.headers.Len() == 0 && self.rawHeaders.Len() == 0 && self.rawHead.Len() == 0 &&
+			!self.rawHeadHasSensitive && self.rawTargetLen == 0i32 && self.pathLen == 0i32 &&
+			self.queryLen == 0i32 && self.hostLen == 0i32 && !self.hasLazyQuery &&
+			!self.hasLazyCookies && self.queryParams.Len() == 0 && self.pathParams.Len() == 0 &&
 			self.cookies.Len() == 0 && self.trailers.Len() == 0 && self.bodyBuf.Len() == 0 &&
 			self.sensitiveBuf.Len() == 0 && self.respHeaders.Len() == 0 &&
+			self.fastContentType.Len() == 0 && self.fastRespText.Len() == 0 &&
 			self.respBodyBuf.Len() == 0 && self.rawTarget.Len() == 0 && self.path.Len() == 0 &&
 			self.rawQuery.Len() == 0 && self.host.Len() == 0 && self.remoteAddr.Len() == 0 &&
 			self.peerSubject.Len() == 0 && self.upgradeProtocol.Len() == 0 &&

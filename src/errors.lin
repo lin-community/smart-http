@@ -1,7 +1,7 @@
 //! Errors, HTTP status metadata, resource limits, and server configuration for `smart-http`.
 
 /// Package version matching `lin.toml`.
-pub const VERSION: String = "0.1.2"
+pub const VERSION: String = "0.1.4"
 
 /// Classification of HTTP parsing, framing, limit, security, and transport errors.
 pub enum HttpErrorKind {
@@ -295,11 +295,11 @@ pub struct HttpServerConfig {
 	/// Coalesced outbound write flush threshold in bytes (Gate 4 batching ceiling).
 	pub flushThreshold: I64 = 32_768
 	/// Initial read chunk size passed to `smart-socket`.
-	pub readBufferBytes: I64 = 16_384
+	pub readBufferBytes: I64 = 4_096
 	/// Hard maximum `smart-socket` `ReadBuffer` memory ceiling per connection.
 	pub maxReadBufferBytes: I64 = 1_048_576
 	/// Bounded outbound write queue capacity per `smart-socket` session.
-	pub writeQueueCap: I64 = 256
+	pub writeQueueCap: I64 = 16
 	/// Maximum single coalesced write batch size in `smart-socket`.
 	pub writeBatchMaxBytes: I64 = 131_072
 	/// Maximum concurrent connections accepted by `smart-socket`.
@@ -336,6 +336,9 @@ def HttpServerConfig {
 		}
 		if self.maxReadBufferBytes < self.limits.maxHeaderBytes {
 			return .Err(HttpError.InvalidConfig("maxReadBufferBytes must be >= limits.maxHeaderBytes"))
+		}
+		if self.maxReadBufferBytes < self.readBufferBytes {
+			return .Err(HttpError.InvalidConfig("maxReadBufferBytes must be >= readBufferBytes"))
 		}
 		if self.writeQueueCap <= 0 || self.writeBatchMaxBytes <= 0 {
 			return .Err(HttpError.InvalidConfig("write queue sizes must be > 0"))

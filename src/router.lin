@@ -497,7 +497,11 @@ def RadixRouter {
 	///
 	/// Static routes perform zero heap allocations (`0 B/op`, `0 allocs/op`).
 	pub fun Lookup(self, method: HttpMethod, path: String, paramsOut: List[KeyValue]) -> RouteMatch {
-		let pathBytes = path.Bytes()
+		self.LookupBytes(method, path.Bytes(), paramsOut)
+	}
+
+	/// Zero-allocation byte-slice variant of `Lookup` (avoids materializing a `String` for `path`).
+	pub fun LookupBytes(self, method: HttpMethod, pathBytes: Slice[U8], paramsOut: List[KeyValue]) -> RouteMatch {
 		let idx = method.FastIndex()
 		if idx >= 0 {
 			match self.fastTrees[idx].MatchPath(pathBytes, paramsOut, true) {
@@ -558,7 +562,7 @@ def RadixRouter {
 
 	/// Dispatches `ctx` through this `RadixRouter`, populating path parameters automatically.
 	pub fun Dispatch(self, var ctx: RequestCtx) {
-		match self.Lookup(ctx.Method(), ctx.Path(), ctx.pathParams) {
+		match self.LookupBytes(ctx.Method(), ctx.PathBytes(), ctx.pathParams) {
 			.Matched(h) => h(var ctx)
 			.MethodNotAllowed(allow) => {
 				ctx.SetHeader("Allow", allow)
