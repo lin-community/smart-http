@@ -499,7 +499,11 @@ fun DecodeHttpStep(
 							}
 						}
 
-						(*st).decoder = BodyDecoder.New(framing, cfg.limits)
+						var decoderLimits = cfg.limits
+						if !(*st).streamingMode && decoderLimits.maxBufferedBodyBytes < decoderLimits.maxBodyBytes {
+							decoderLimits.maxBodyBytes = decoderLimits.maxBufferedBodyBytes
+						}
+						(*st).decoder = BodyDecoder.New(framing, decoderLimits)
 						if (*st).streamingMode {
 							match (*rt).streamHandler {
 								.Some(sh) => {
@@ -740,8 +744,25 @@ fun BuildHttpProcessor(rt: ^SharedHttpRuntime) -> smart_socket.MessageProcessor[
 					// 4. Raw `Hijack()` handoff via `smart-socket`'s `Session.Hijack()`.
 					if ctx.IsHijackRequested() {
 						if ctx.respHandled &&
-								(ctx.RespHeaders().Len() > 0 || ctx.RespBody().Len() > 0 || ctx.StatusCode() != 200) {
-							_ = EncodeResponse(ctx, (*rt).cfg.serverHeader, (*st).outBuf)
+								(ctx.RespHeaders().Len() > 0 || ctx.RespBody().Len() > 0 ||
+								ctx.StatusCode() != 200 || ctx.HasInvalidRespHeader()) {
+							match EncodeResponse(ctx, (*rt).cfg.serverHeader, (*st).outBuf) {
+								.Ok(_) => {}
+								.Err(err) => {
+									(*st).outBuf.Clear()
+									EncodeErrorResponse(
+										err.statusCode,
+										err.message,
+										(*rt).cfg.serverHeader,
+										(*st).outBuf,
+									)
+									ReleasePooledCtx(rt, ctx)
+									FlushConnOut(session, st)
+									(*st).phase = .Closed
+									session.Close(false)
+									return
+								}
+							}
 						}
 						FlushConnOut(session, st)
 						(*st).requestsHandled += 1
@@ -794,7 +815,16 @@ fun BuildHttpProcessor(rt: ^SharedHttpRuntime) -> smart_socket.MessageProcessor[
 								.Ok(shouldSendBody) => {
 									_ = session.WriteOwned(var head)
 									if shouldSendBody {
-										_ = session.SendFile(spec.path, spec.offset, spec.count)
+										match session.SendFile(spec.path, spec.offset, spec.count) {
+											.Ok(_) => {}
+											.Err(_) => {
+												(*st).requestsHandled += 1
+												ReleasePooledCtx(rt, ctx)
+												(*st).phase = .Closed
+												session.Close(false)
+												return
+											}
+										}
 									}
 								}
 								.Err(err) => {
@@ -910,9 +940,9 @@ fun BuildHttpProcessor(rt: ^SharedHttpRuntime) -> smart_socket.MessageProcessor[
 			}
 		}
 		onStateEvent: (session, ev) => match ev {
-			.SessionClosed => CleanupConn(rt, session.Id())
-			.SessionHijacked => CleanupConn(rt, session.Id())
-			.DecodeError(_) => CleanupConn(rt, session.Id())
+			.SessionClosed => CleanupConn(rt, session.Id(), session.RemoteAddr())
+			.SessionHijacked => CleanupConn(rt, session.Id(), session.RemoteAddr())
+			.DecodeError(_) => CleanupConn(rt, session.Id(), session.RemoteAddr())
 			.ReadIdle => {
 				session.Close(false)
 			}
@@ -921,7 +951,12 @@ fun BuildHttpProcessor(rt: ^SharedHttpRuntime) -> smart_socket.MessageProcessor[
 	}
 }
 
-fun CleanupConn(rt: ^SharedHttpRuntime, sid: I64) {
+fun CleanupConn(rt: ^SharedHttpRuntime, sid: I64, remoteAddr: String) {
+	if remoteAddr.Len() > 0 {
+		(*rt).peerMeta.With { m =>
+			_ = (*m).Delete(remoteAddr)
+		}
+	}
 	let stOpt = (*rt).conns.With { m =>
 		let found = (*m).Get(sid)
 		_ = (*m).Delete(sid)

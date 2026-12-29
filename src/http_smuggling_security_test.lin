@@ -1,0 +1,412 @@
+//! RFC 9112 Request-Smuggling, Protocol CVE Torture, Response-Splitting, SendFileRange,
+//! and Pooled RequestCtx Hygiene Test Suite (100% cross-platform including `wasm32-wasi`).
+
+@file:When(BuildTarget.IS_TEST)
+
+import bytes
+import std.fs
+import std.testing
+
+fun AssertRejectHead(t: ^testing.Test, raw: Slice[U8], limits: HttpLimits, wantStatus: I64, label: String) {
+	var ctx = RequestCtx.New(1)
+	match ParseRequestHead(raw, limits, var ctx) {
+		.Ok(.Complete(_, _, _)) => t.Fail("expected rejection (" + wantStatus.ToString() + ") for: " + label)
+		.Ok(.Incomplete) => t.Fail("expected rejection (got Incomplete) for: " + label)
+		.Err(err) => {
+			if err.statusCode != wantStatus {
+				t.Fail(label + ": expected " + wantStatus.ToString() + ", got " + err.ToString())
+			}
+		}
+	}
+}
+
+fun MakeBytesWithNul(prefix: Slice[U8], suffix: Slice[U8]) -> List[U8] {
+	let buf = List[U8].WithCapacity(prefix.Len() + 1 + suffix.Len())
+	bytes.AppendSlice(buf, prefix)
+	buf.Push(0u8)
+	bytes.AppendSlice(buf, suffix)
+	buf
+}
+
+@Test
+fun TestRfc9112SmugglingCveTortureMatrix(t: ^testing.Test) {
+	let lim = HttpLimits.Default()
+
+	// 1. CL.TE and TE.CL dual framing smuggling -> 400 + engine forces Connection: close
+	let clTe = b"POST / HTTP/1.1\r\nHost: sec.local\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+	let teCl = b"POST / HTTP/1.1\r\nHost: sec.local\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n"
+	AssertRejectHead(t, clTe, lim, 400, "CL.TE smuggling")
+	AssertRejectHead(t, teCl, lim, 400, "TE.CL smuggling")
+
+	var pool = RequestCtxPool.New(4)
+	var eng = HttpConnEngine.New(HttpServerConfig.Default(), "127.0.0.1:9000", false, "")
+	let clTeResp = List[U8].New()
+	let step = eng.Feed(
+		clTe,
+		var pool,
+		(var ctx) => ctx.Text(200, "should-not-run"),
+		out => bytes.AppendSlice(clTeResp, out),
+	)
+	t.Assert(step.shouldClose, "CL.TE must close connection")
+	t.Equal(step.requestsCompleted, 0)
+	let respStr = String.FromBytes(clTeResp.AsSlice())
+	t.Assert(respStr.Contains("HTTP/1.1 400 Bad Request"))
+	t.Assert(respStr.Contains("Connection: close"))
+
+	// 2. Duplicate conflicting CL, negative, non-numeric, and exact I64-overflow CL
+	AssertRejectHead(
+		t,
+		b"POST / HTTP/1.1\r\nHost: sec.local\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\n",
+		lim,
+		400,
+		"conflicting duplicate CL (5 vs 10)",
+	)
+	AssertRejectHead(t, b"POST / HTTP/1.1\r\nHost: sec.local\r\nContent-Length: -5\r\n\r\n", lim, 400, "negative CL")
+	AssertRejectHead(
+		t,
+		b"POST / HTTP/1.1\r\nHost: sec.local\r\nContent-Length: abc\r\n\r\n",
+		lim,
+		400,
+		"non-numeric CL",
+	)
+	AssertRejectHead(
+		t,
+		b"POST / HTTP/1.1\r\nHost: sec.local\r\nContent-Length: 5a\r\n\r\n",
+		lim,
+		400,
+		"alphanumeric CL",
+	)
+	AssertRejectHead(
+		t,
+		b"POST / HTTP/1.1\r\nHost: sec.local\r\nContent-Length: 9223372036854775808\r\n\r\n",
+		lim,
+		400,
+		"I64::MAX+1 overflow CL",
+	)
+	AssertRejectHead(
+		t,
+		b"POST / HTTP/1.1\r\nHost: sec.local\r\nContent-Length: 9223372036854775807\r\n\r\n",
+		lim,
+		413,
+		"I64::MAX exceeds maxBodyBytes",
+	)
+
+	// 3. Obfuscated Transfer-Encoding, obs-fold, bare LF/CR, NUL in header name/value/URI
+	AssertRejectHead(
+		t,
+		b"POST / HTTP/1.1\r\nHost: sec.local\r\nTransfer-Encoding : chunked\r\n\r\n",
+		lim,
+		400,
+		"space before colon in TE",
+	)
+	AssertRejectHead(
+		t,
+		b"POST / HTTP/1.1\r\nHost: sec.local\r\nTransfer-Encoding\t: chunked\r\n\r\n",
+		lim,
+		400,
+		"tab before colon in TE",
+	)
+	AssertRejectHead(
+		t,
+		b"POST / HTTP/1.1\r\nHost: sec.local\r\nTransfer-Encoding: xchunked\r\n\r\n",
+		lim,
+		501,
+		"xchunked unsupported TE",
+	)
+	AssertRejectHead(
+		t,
+		b"POST / HTTP/1.1\r\nHost: sec.local\r\nTransfer-Encoding: chunked extra\r\n\r\n",
+		lim,
+		400,
+		"obfuscated TE with space",
+	)
+	AssertRejectHead(
+		t,
+		b"POST / HTTP/1.1\r\nHost: sec.local\r\nTransfer-Encoding: chunked;q=1\r\n\r\n",
+		lim,
+		400,
+		"obfuscated TE with semicolon param",
+	)
+	AssertRejectHead(
+		t,
+		b"POST / HTTP/1.1\r\nHost: sec.local\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n",
+		lim,
+		400,
+		"duplicate TE chunked",
+	)
+	AssertRejectHead(
+		t,
+		b"GET / HTTP/1.1\r\nHost: sec.local\r\nX-Hdr: first\r\n continuation\r\n\r\n",
+		lim,
+		400,
+		"obs-fold SP continuation",
+	)
+	AssertRejectHead(
+		t,
+		b"GET / HTTP/1.1\r\nHost: sec.local\r\nX-Hdr: first\r\n\tcontinuation\r\n\r\n",
+		lim,
+		400,
+		"obs-fold HTAB continuation",
+	)
+	AssertRejectHead(t, b"GET / HTTP/1.1\nHost: sec.local\r\n\r\n", lim, 400, "bare LF request-line")
+	AssertRejectHead(t, b"GET / HTTP/1.1\r\nHost: sec.local\nX-A: 1\r\n\r\n", lim, 400, "bare LF header")
+
+	// NUL byte in URI, header name, and header value
+	let nulUri = MakeBytesWithNul(b"GET /admin", b"/bypass HTTP/1.1\r\nHost: sec.local\r\n\r\n")
+	AssertRejectHead(t, nulUri.AsSlice(), lim, 400, "NUL in request URI")
+
+	let nulName = MakeBytesWithNul(b"GET / HTTP/1.1\r\nHost: sec.local\r\nX-Bad", b"Name: 1\r\n\r\n")
+	AssertRejectHead(t, nulName.AsSlice(), lim, 400, "NUL in header name")
+
+	let nulVal = MakeBytesWithNul(b"GET / HTTP/1.1\r\nHost: sec.local\r\nX-Val: ok", b"evil\r\n\r\n")
+	AssertRejectHead(t, nulVal.AsSlice(), lim, 400, "NUL in header value")
+}
+
+@Test
+fun TestChunkedTortureEarlyFailClosedAndDoSCaps(t: ^testing.Test) {
+	let lim = HttpLimits{
+		maxUriBytes: 24
+		maxMethodBytes: 10
+		maxHeaderLineBytes: 40
+		maxHeaderBytes: 128
+		maxHeaderCount: 3
+		maxBodyBytes: 32
+		maxBufferedBodyBytes: 16
+		maxChunkExtBytes: 12
+		maxTrailerCount: 2
+		maxTrailerBytes: 48
+		maxDrainBytes: 32
+	}
+
+	// 1. Hex chunk-size overflow (`FFFFFFFFFFFFFFFF`, `7FFFFFFFFFFFFFFF`), invalid hex, missing trailing CRLF
+	let badChunks: List[String] = [
+		"FFFFFFFFFFFFFFFF\r\n0\r\n\r\n",
+		"7FFFFFFFFFFFFFFF\r\n0\r\n\r\n",
+		"GHIJ\r\nhello\r\n0\r\n\r\n",
+		"5\r\nhello0\r\n\r\n",
+		"5\r\nhello\n0\r\n\r\n",
+		"5;ext=0123456789abcdef\r\nhello\r\n0\r\n\r\n",
+	]
+	var i: I64 = 0
+	for i < badChunks.Len() {
+		var dec = BodyDecoder.New(.Chunked, lim)
+		let trailers = List[HeaderEntry].New()
+		match dec.Feed(badChunks[i].Bytes(), _chunk => .Ok(.()), trailers) {
+			.Ok(_) => t.Fail("expected chunked torture error for case " + i.ToString())
+			.Err(e) => t.Equal(e.statusCode, 400)
+		}
+		i += 1
+	}
+
+	// 2. Truncated chunk: incomplete body MUST NOT complete or invoke handler!
+	var cfg = HttpServerConfig.Default()
+	cfg.limits = lim
+	var pool = RequestCtxPool.New(4)
+	var engTrunc = HttpConnEngine.New(cfg, "127.0.0.1:9001", false, "")
+	let invoked = box false
+	let truncWire = b"POST /c HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel"
+	let truncStep = engTrunc.Feed(truncWire, var pool, (var ctx) => {
+		*invoked = true
+		ctx.Text(200, "nope")
+	}) { _out => }
+	t.Assert(!(*invoked), "truncated chunk must not invoke handler")
+	t.Equal(truncStep.requestsCompleted, 0)
+	t.Assert(!truncStep.shouldClose)
+	engTrunc.Cleanup(var pool)
+	t.Equal(pool.Stats().pooledLen, 1)
+
+	// 3. Max-body-bytes breach fails closed on chunk-size line BEFORE any payload bytes are buffered!
+	var engOom = HttpConnEngine.New(cfg, "127.0.0.1:9002", false, "")
+	let outOom = List[U8].New()
+	// Buffered mode has maxBufferedBodyBytes=16; chunk size 0x20 (32) exceeds 16 BEFORE any data bytes arrive!
+	let earlyOverWire = b"POST /c HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n20\r\n"
+	let overStep = engOom.Feed(
+		earlyOverWire,
+		var pool,
+		(var ctx) => ctx.Text(200, "nope"),
+		out => bytes.AppendSlice(outOom, out),
+	)
+	t.Assert(overStep.shouldClose, "oversized chunk-size line must fail closed immediately")
+	t.Assert(String.FromBytes(outOom.AsSlice()).Contains("413 Payload Too Large"))
+
+	// 4. Header-count / header-bytes / URI-length DoS caps
+	AssertRejectHead(t, b"GET /01234567890123456789012345 HTTP/1.1\r\nHost: a\r\n\r\n", lim, 414, "URI DoS cap -> 414")
+	AssertRejectHead(
+		t,
+		b"GET /ok HTTP/1.1\r\nHost: a\r\nX-1: 1\r\nX-2: 2\r\nX-3: 3\r\n\r\n",
+		lim,
+		431,
+		"header count DoS cap -> 431",
+	)
+	AssertRejectHead(
+		t,
+		b"GET /ok HTTP/1.1\r\nHost: a\r\nX-Long: 0123456789012345678901234567890123456789\r\n\r\n",
+		lim,
+		431,
+		"header line DoS cap -> 431",
+	)
+}
+
+@Test
+fun TestResponseSplittingCrlfAndNulGuardOnSetAndAddHeader(t: ^testing.Test) {
+	// 1. SetHeader & AddHeader immediately reject \r, \n, \0 in header names and values
+	let badNames: List[String] = ["X-Bad\r\nInject", "X-Bad\nName", "X-Bad Name", ""]
+	var i: I64 = 0
+	for i < badNames.Len() {
+		var ctx = RequestCtx.New(10 + i)
+		ctx.SetHeader(badNames[i], "safe")
+		t.Assert(ctx.HasInvalidRespHeader(), "SetHeader must flag unsafe header name")
+		t.Equal(ctx.RespHeaders().Len(), 0, "unsafe header name must never be stored")
+		let out = List[U8].New()
+		match EncodeResponse(ctx, "smart-http/0.1", out) {
+			.Err(e) => {
+				t.Equal(e.kind, .SmugglingRejected)
+				t.Equal(out.Len(), 0, "failed EncodeResponse must leave zero partial bytes")
+			}
+			.Ok(_) => t.Fail("EncodeResponse must reject poisoned ctx for bad name")
+		}
+		i += 1
+	}
+
+	let nulVal = String.FromBytes(MakeBytesWithNul(b"ok", b"injected").AsSlice())
+	let badVals: List[String] = [
+		"ok\r\nSet-Cookie: pwn=1", "ok\nX-Split: 1", "ok\rX-Split: 1", nulVal,
+	]
+	i = 0
+	for i < badVals.Len() {
+		var ctx = RequestCtx.New(20 + i)
+		ctx.AddHeader("X-Test", badVals[i])
+		t.Assert(ctx.HasInvalidRespHeader(), "AddHeader must flag unsafe header value")
+		t.Assert(ctx.RespHeader("X-Test").IsNone(), "unsafe header value must never be stored")
+		let out = List[U8].New()
+		match EncodeResponse(ctx, "smart-http/0.1", out) {
+			.Err(e) => {
+				t.Equal(e.kind, .SmugglingRejected)
+				t.Equal(out.Len(), 0)
+			}
+			.Ok(_) => t.Fail("EncodeResponse must reject poisoned ctx for bad value")
+		}
+		i += 1
+	}
+
+	// 2. Checked variants return .Err(.SmugglingRejected) without poisoning ctx
+	var checkedCtx = RequestCtx.New(30)
+	let err1 = t.AssertErr(checkedCtx.SetHeaderChecked("X-Test", "bad\r\nval"))
+	t.Equal(err1.kind, .SmugglingRejected)
+	let err2 = t.AssertErr(checkedCtx.AddHeaderChecked("Bad\0Name", "val"))
+	t.Equal(err2.kind, .SmugglingRejected)
+	t.Assert(!checkedCtx.HasInvalidRespHeader())
+	_ = t.AssertOk(checkedCtx.SetHeaderChecked("X-Safe", "good-value"))
+	t.Equal(checkedCtx.RespHeader("X-Safe") ?? "", "good-value")
+
+	// 3. HttpServerConfig.Validate rejects CRLF serverHeader
+	var badCfg = HttpServerConfig.Default()
+	badCfg.serverHeader = "smart-http\r\nX-Evil: 1"
+	let cfgErr = t.AssertErr(badCfg.Validate())
+	t.Equal(cfgErr.kind, .InvalidConfig)
+
+	// 4. Reset() clears invalidRespHeader cleanly and AuditZeroized() passes
+	var poisoned = RequestCtx.New(31)
+	poisoned.SetHeader("X-Evil", "a\r\nb")
+	t.Assert(poisoned.HasInvalidRespHeader())
+	_ = poisoned.Reset()
+	t.Assert(!poisoned.HasInvalidRespHeader())
+	t.Assert(poisoned.AuditZeroized())
+}
+
+@Test
+fun TestSendFileRangeEdgeCasesZeroByteFileAndHeadSansIo(t: ^testing.Test) {
+	let tmpDir = t.TempDir()
+	let emptyPath = tmpDir + "/empty_zero.bin"
+	let dataPath = tmpDir + "/range_edges.bin"
+	_ = t.AssertOk(fs.WriteBytes(emptyPath, b""))
+	let payload = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	_ = t.AssertOk(fs.WriteBytes(dataPath, payload))
+	defer {
+		_ = fs.Remove(emptyPath)
+		_ = fs.Remove(dataPath)
+	}
+
+	var router = RadixRouter.New()
+	_ = t.AssertOk(router.Get("/zero") { var ctx =>
+		_ = t.AssertOk(ctx.SendFile(emptyPath, "application/octet-stream"))
+	})
+	_ = t.AssertOk(router.Get("/exact-slice") { var ctx =>
+		_ = t.AssertOk(ctx.SendFileRange(206, dataPath, 10, 6, "text/plain"))
+	})
+	_ = t.AssertOk(router.Get("/clamped-tail") { var ctx =>
+		_ = t.AssertOk(ctx.SendFileRange(206, dataPath, 30, 100, "text/plain"))
+	})
+	_ = t.AssertOk(router.Get("/past-eof") { var ctx =>
+		_ = t.AssertOk(ctx.SendFileRange(206, dataPath, 999, 10, "text/plain"))
+	})
+	_ = t.AssertOk(router.Head("/exact-slice") { var ctx =>
+		_ = t.AssertOk(ctx.SendFileRange(200, dataPath, 0, -1, "text/plain"))
+	})
+
+	var pool = RequestCtxPool.New(2)
+	var eng = HttpConnEngine.New(HttpServerConfig.Default(), "127.0.0.1:9005", false, "")
+
+	// 0-byte file
+	let wZero = List[U8].New()
+	let rZero = eng.Feed(
+		b"GET /zero HTTP/1.1\r\nHost: f.local\r\n\r\n",
+		var pool,
+		router.AsHandler(),
+		c => bytes.AppendSlice(wZero, c),
+	)
+	t.Equal(rZero.requestsCompleted, 1)
+	let sZero = String.FromBytes(wZero.AsSlice())
+	t.Assert(sZero.Contains("HTTP/1.1 200 OK"))
+	t.Assert(sZero.Contains("Content-Length: 0\r\n"))
+	t.Assert(sZero.EndsWith("\r\n\r\n"))
+
+	// Exact slice [10..16] == "ABCDEF"
+	let wSlice = List[U8].New()
+	_ = eng.Feed(
+		b"GET /exact-slice HTTP/1.1\r\nHost: f.local\r\n\r\n",
+		var pool,
+		router.AsHandler(),
+		c => bytes.AppendSlice(wSlice, c),
+	)
+	let sSlice = String.FromBytes(wSlice.AsSlice())
+	t.Assert(sSlice.Contains("HTTP/1.1 206 Partial Content"))
+	t.Assert(sSlice.Contains("Content-Length: 6\r\n"))
+	t.Assert(sSlice.EndsWith("\r\n\r\nABCDEF"))
+
+	// Clamped tail [30..36] == "UVWXYZ"
+	let wTail = List[U8].New()
+	_ = eng.Feed(
+		b"GET /clamped-tail HTTP/1.1\r\nHost: f.local\r\n\r\n",
+		var pool,
+		router.AsHandler(),
+		c => bytes.AppendSlice(wTail, c),
+	)
+	let sTail = String.FromBytes(wTail.AsSlice())
+	t.Assert(sTail.Contains("Content-Length: 6\r\n"))
+	t.Assert(sTail.EndsWith("\r\n\r\nUVWXYZ"))
+
+	// Past EOF -> Content-Length: 0
+	let wEof = List[U8].New()
+	_ = eng.Feed(
+		b"GET /past-eof HTTP/1.1\r\nHost: f.local\r\n\r\n",
+		var pool,
+		router.AsHandler(),
+		c => bytes.AppendSlice(wEof, c),
+	)
+	let sEof = String.FromBytes(wEof.AsSlice())
+	t.Assert(sEof.Contains("Content-Length: 0\r\n"))
+	t.Assert(sEof.EndsWith("\r\n\r\n"))
+
+	// HEAD -> full Content-Length: 36 and empty body
+	let wHead = List[U8].New()
+	_ = eng.Feed(
+		b"HEAD /exact-slice HTTP/1.1\r\nHost: f.local\r\n\r\n",
+		var pool,
+		router.AsHandler(),
+		c => bytes.AppendSlice(wHead, c),
+	)
+	let sHead = String.FromBytes(wHead.AsSlice())
+	t.Assert(sHead.Contains("Content-Length: 36\r\n"))
+	t.Assert(sHead.EndsWith("\r\n\r\n"))
+}

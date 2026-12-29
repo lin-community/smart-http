@@ -291,7 +291,12 @@ def HttpConnEngine {
 								}
 							}
 
-							self.decoder = BodyDecoder.New(framing, self.cfg.limits)
+							var decoderLimits = self.cfg.limits
+							if !self.streamingMode &&
+									decoderLimits.maxBufferedBodyBytes < decoderLimits.maxBodyBytes {
+								decoderLimits.maxBodyBytes = decoderLimits.maxBufferedBodyBytes
+							}
+							self.decoder = BodyDecoder.New(framing, decoderLimits)
 
 							// In streaming mode, deliver `.Head` immediately so handler can inspect or early-reject.
 							if self.streamingMode {

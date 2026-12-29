@@ -82,6 +82,43 @@ pub fun AppendHexI64(out: List[U8], n: I64) {
 /// Returns `.Ok(true)` if the caller should transmit the `bodyLen`-byte response body after `out`,
 /// or `.Ok(false)` when no body is permitted (`1xx`/`204`/`304`/`HEAD`/empty body).
 pub fun EncodeResponseHead(ctx: RequestCtx, serverHeader: String, bodyLen: I64, out: List[U8]) -> Bool ! HttpError {
+	if ctx.HasInvalidRespHeader() {
+		return .Err(HttpError.Smuggling("invalid CRLF or control character in outbound response header"))
+	}
+	if serverHeader.Len() > 0 && !IsSafeOutboundHeader("Server", serverHeader) {
+		return .Err(HttpError.Smuggling("invalid CRLF or control character in Server header"))
+	}
+
+	// Pre-validate all outbound headers before appending any wire bytes to `out`.
+	var hasContentLength = false
+	var hasTransferEncoding = false
+	var hasConnection = false
+	var hasServer = false
+	let hdrs = ctx.RespHeaders()
+	var vi: I64 = 0
+	for vi < hdrs.Len() {
+		let h = hdrs[vi]
+		if !IsSafeOutboundHeader(h.name, h.value) {
+			return .Err(HttpError.Smuggling("invalid CRLF or control character in outbound response header"))
+		}
+		if bytes.AsciiEqualFold(h.name, "content-length") {
+			if hasContentLength || hasTransferEncoding {
+				return .Err(HttpError.Smuggling("conflicting or duplicate Content-Length in outbound response"))
+			}
+			hasContentLength = true
+		} else if bytes.AsciiEqualFold(h.name, "transfer-encoding") {
+			if hasContentLength {
+				return .Err(HttpError.Smuggling("conflicting Transfer-Encoding and Content-Length in outbound response"))
+			}
+			hasTransferEncoding = true
+		} else if bytes.AsciiEqualFold(h.name, "connection") {
+			hasConnection = true
+		} else if bytes.AsciiEqualFold(h.name, "server") {
+			hasServer = true
+		}
+		vi += 1
+	}
+
 	let status = ctx.StatusCode()
 	let isNoBodyStatus = (status >= 100 && status < 200) || status == 204 || status == 304
 	let isHeadReq = match ctx.Method() {
@@ -95,27 +132,9 @@ pub fun EncodeResponseHead(ctx: RequestCtx, serverHeader: String, bodyLen: I64, 
 	bytes.AppendString(out, StatusReason(status))
 	bytes.AppendString(out, "\r\n")
 
-	var hasContentLength = false
-	var hasTransferEncoding = false
-	var hasConnection = false
-	var hasServer = false
-
-	let hdrs = ctx.RespHeaders()
 	var i: I64 = 0
 	for i < hdrs.Len() {
 		let h = hdrs[i]
-		if !IsSafeOutboundHeader(h.name, h.value) {
-			return .Err(HttpError.Smuggling("invalid CRLF or control character in outbound response header"))
-		}
-		if bytes.AsciiEqualFold(h.name, "content-length") {
-			hasContentLength = true
-		} else if bytes.AsciiEqualFold(h.name, "transfer-encoding") {
-			hasTransferEncoding = true
-		} else if bytes.AsciiEqualFold(h.name, "connection") {
-			hasConnection = true
-		} else if bytes.AsciiEqualFold(h.name, "server") {
-			hasServer = true
-		}
 		bytes.AppendString(out, h.name)
 		bytes.AppendString(out, ": ")
 		bytes.AppendString(out, h.value)
@@ -213,6 +232,17 @@ def ChunkedResponseEncoder {
 		if self.headWritten {
 			return .Err(HttpError.New(.Protocol, 500, "chunked response head already encoded"))
 		}
+		if serverHeader.Len() > 0 && !IsSafeOutboundHeader("Server", serverHeader) {
+			return .Err(HttpError.Smuggling("invalid outbound Server header in chunked response"))
+		}
+		var vi: I64 = 0
+		for vi < headers.Len() {
+			let h = headers[vi]
+			if !IsSafeOutboundHeader(h.name, h.value) {
+				return .Err(HttpError.Smuggling("invalid outbound header in chunked response"))
+			}
+			vi += 1
+		}
 		bytes.AppendString(out, "HTTP/1.1 ")
 		AppendDecimalI64(out, statusCode)
 		out.Push(b' ')
@@ -223,9 +253,6 @@ def ChunkedResponseEncoder {
 		var i: I64 = 0
 		for i < headers.Len() {
 			let h = headers[i]
-			if !IsSafeOutboundHeader(h.name, h.value) {
-				return .Err(HttpError.Smuggling("invalid outbound header in chunked response"))
-			}
 			if bytes.AsciiEqualFold(h.name, "content-length") ||
 					bytes.AsciiEqualFold(h.name, "transfer-encoding") ||
 					bytes.AsciiEqualFold(h.name, "connection") {
@@ -276,13 +303,18 @@ def ChunkedResponseEncoder {
 		if !self.headWritten || self.finished {
 			return .Err(HttpError.New(.Protocol, 500, "invalid chunked encoder state for final chunk"))
 		}
+		var vi: I64 = 0
+		for vi < trailers.Len() {
+			let h = trailers[vi]
+			if !IsSafeOutboundHeader(h.name, h.value) {
+				return .Err(HttpError.Smuggling("invalid outbound trailer header"))
+			}
+			vi += 1
+		}
 		bytes.AppendString(out, "0\r\n")
 		var i: I64 = 0
 		for i < trailers.Len() {
 			let h = trailers[i]
-			if !IsSafeOutboundHeader(h.name, h.value) {
-				return .Err(HttpError.Smuggling("invalid outbound trailer header"))
-			}
 			bytes.AppendString(out, h.name)
 			bytes.AppendString(out, ": ")
 			bytes.AppendString(out, h.value)
@@ -308,7 +340,7 @@ pub fun ValidateWebSocketUpgrade(ctx: RequestCtx) -> String ! HttpError {
 		.Some(v) => v
 		.None => return .Err(HttpError.New(.UpgradeRejected, 400, "missing Upgrade header"))
 	}
-	if !bytes.AsciiEqualFold(upg, "websocket") {
+	if !HeaderListContainsToken(upg, "websocket") {
 		return .Err(HttpError.New(.UpgradeRejected, 400, "Upgrade header is not websocket"))
 	}
 	let conn = match ctx.Header("Connection") {

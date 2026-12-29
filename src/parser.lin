@@ -611,9 +611,16 @@ pub fun ParseRequestHead(data: Slice[U8], limits: HttpLimits, var ctx: RequestCt
 				return .Err(HttpError.Smuggling("empty Transfer-Encoding header"))
 			}
 			if !SliceEqFoldLower(valSlice, b"chunked") {
-				// Reject stacked chunked, gzip-only, xchunked, etc.
+				// Reject stacked chunked, obfuscated whitespace/parameters, and unknown codings.
 				if FindByteInSlice(valSlice, b',') >= 0 {
 					return .Err(HttpError.Smuggling("stacked or multiple Transfer-Encoding codings rejected"))
+				}
+				var ti: I64 = 0
+				for ti < valSlice.Len() {
+					if !IsTokenChar(valSlice[ti]) {
+						return .Err(HttpError.Smuggling("obfuscated or malformed Transfer-Encoding value"))
+					}
+					ti += 1
 				}
 				return .Err(HttpError.NotImplemented("unsupported Transfer-Encoding coding"))
 			}

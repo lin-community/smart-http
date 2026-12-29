@@ -239,6 +239,7 @@ pub struct RequestCtx {
 	bodyStreamed: Bool
 	statusCode: I64
 	respHeaders: List[HeaderEntry]
+	invalidRespHeader: ?String = .None
 	respBodyBuf: List[U8]
 	sendFile: ?SendFileSpec
 	respChunked: Bool
@@ -281,6 +282,7 @@ def RequestCtx {
 			bodyStreamed: false
 			statusCode: 200
 			respHeaders: List[HeaderEntry].WithCapacity(8)
+			invalidRespHeader: .None
 			respBodyBuf: List[U8].WithCapacity(1024)
 			sendFile: .None
 			respChunked: false
@@ -589,8 +591,15 @@ def RequestCtx {
 	}
 
 	/// Sets or replaces a response header (ASCII case-insensitive replacement).
+	///
+	/// Rejects response-splitting / CRLF / NUL / invalid header names or values immediately:
+	/// unsafe headers are never stored and poison outbound encoding so the server fails closed.
 	pub fun SetHeader(var self, name: String, value: String) {
 		self.respHandled = true
+		if !IsSafeOutboundHeader(name, value) {
+			self.invalidRespHeader = .Some("invalid CRLF or control character in outbound response header")
+			return
+		}
 		if IsSensitiveHeaderName(name) {
 			bytes.AppendString(self.sensitiveBuf, name)
 			self.sensitiveBuf.Push(b':')
@@ -608,9 +617,25 @@ def RequestCtx {
 		self.respHeaders.Push(HeaderEntry{ name: name; value: value })
 	}
 
+	/// Validated variant of `SetHeader` returning `.Err(HttpError.Smuggling)` without poisoning `ctx`.
+	pub fun SetHeaderChecked(var self, name: String, value: String) -> Unit ! HttpError {
+		if !IsSafeOutboundHeader(name, value) {
+			return .Err(HttpError.Smuggling("invalid CRLF or control character in outbound response header"))
+		}
+		self.SetHeader(name, value)
+		.Ok(.())
+	}
+
 	/// Appends a response header without replacing existing headers of the same name.
+	///
+	/// Rejects response-splitting / CRLF / NUL / invalid header names or values immediately:
+	/// unsafe headers are never stored and poison outbound encoding so the server fails closed.
 	pub fun AddHeader(var self, name: String, value: String) {
 		self.respHandled = true
+		if !IsSafeOutboundHeader(name, value) {
+			self.invalidRespHeader = .Some("invalid CRLF or control character in outbound response header")
+			return
+		}
 		if IsSensitiveHeaderName(name) {
 			bytes.AppendString(self.sensitiveBuf, name)
 			self.sensitiveBuf.Push(b':')
@@ -618,6 +643,24 @@ def RequestCtx {
 			self.sensitiveBuf.Push(0u8)
 		}
 		self.respHeaders.Push(HeaderEntry{ name: name; value: value })
+	}
+
+	/// Validated variant of `AddHeader` returning `.Err(HttpError.Smuggling)` without poisoning `ctx`.
+	pub fun AddHeaderChecked(var self, name: String, value: String) -> Unit ! HttpError {
+		if !IsSafeOutboundHeader(name, value) {
+			return .Err(HttpError.Smuggling("invalid CRLF or control character in outbound response header"))
+		}
+		self.AddHeader(name, value)
+		.Ok(.())
+	}
+
+	/// Returns `true` if a rejected unsafe outbound response header was attempted on this context.
+	@NoGC
+	pub fun HasInvalidRespHeader(self) -> Bool {
+		match self.invalidRespHeader {
+			.Some(_) => true
+			.None => false
+		}
 	}
 
 	/// Looks up a response header by name (ASCII case-insensitive).
@@ -904,6 +947,7 @@ def RequestCtx {
 		self.bodyTruncated = false
 		self.bodyStreamed = false
 		self.statusCode = 200
+		self.invalidRespHeader = .None
 		self.sendFile = .None
 		self.respChunked = false
 		self.respHandled = false
@@ -924,7 +968,9 @@ def RequestCtx {
 			self.rawQuery.Len() == 0 && self.host.Len() == 0 && self.remoteAddr.Len() == 0 &&
 			self.peerSubject.Len() == 0 && self.upgradeProtocol.Len() == 0 &&
 			!self.upgradeRequested && !self.hijackRequested && self.statusCode == 200 &&
-			self.contentLength == -1 && !self.isChunked &&
+			self.contentLength == -1 && !self.isChunked && self.keepAlive &&
+			!self.hasUpgradeHeader && !self.isTls && self.requestSeq == 0 && !self.bodyStreamed &&
+			!self.respHandled && !self.HasInvalidRespHeader() &&
 			(match self.sendFile {
 			.None => true
 			.Some(_) => false

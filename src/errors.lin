@@ -1,7 +1,7 @@
 //! Errors, HTTP status metadata, resource limits, and server configuration for `smart-http`.
 
 /// Package version matching `lin.toml`.
-pub const VERSION: String = "0.1.0"
+pub const VERSION: String = "0.1.1"
 
 /// Classification of HTTP parsing, framing, limit, security, and transport errors.
 pub enum HttpErrorKind {
@@ -345,6 +345,9 @@ def HttpServerConfig {
 		}
 		if self.ctxPoolCap < 0 {
 			return .Err(HttpError.InvalidConfig("ctxPoolCap must be >= 0"))
+		}
+		if self.serverHeader.Len() > 0 && !IsSafeOutboundHeader("Server", self.serverHeader) {
+			return .Err(HttpError.InvalidConfig("serverHeader contains invalid CRLF or control characters"))
 		}
 		.Ok(.())
 	}
