@@ -161,7 +161,26 @@ def HttpConnEngine {
 		onFlush: (Slice[U8]) -> Unit,
 	) -> EngineStepResult {
 		self.streamingMode = false
-		self.FeedInternal(input, var pool, .Some(handler), .None, onFlush)
+		self.FeedInternal(input, var pool, .Some(handler), .None, onFlush, .None)
+	}
+
+	/// Feeds wire bytes `input` in buffered-body handler mode using zero-copy vectored flush slices
+	/// (`[headers, body]`) when flushing immediately without concatenating response bodies into `outBuf`.
+	pub fun FeedVectored(
+		var self,
+		input: Slice[U8],
+		var pool: RequestCtxPool,
+		handler: HttpHandlerFn,
+		onFlushVectored: (Slice[Slice[U8]]) -> Unit,
+	) -> EngineStepResult {
+		self.streamingMode = false
+		let singleFlush: (Slice[U8]) -> Unit = (data) => {
+			if data.Len() > 0 {
+				let arr: Array[Slice[U8], 1] = [data]
+				onFlushVectored(arr.AsSlice())
+			}
+		}
+		self.FeedInternal(input, var pool, .Some(handler), .None, singleFlush, .Some(onFlushVectored))
 	}
 
 	/// Feeds wire bytes `input` in streaming-body mode (Gate 2: O(chunk) RAM without buffering full body).
@@ -173,7 +192,7 @@ def HttpConnEngine {
 		onFlush: (Slice[U8]) -> Unit,
 	) -> EngineStepResult {
 		self.streamingMode = true
-		self.FeedInternal(input, var pool, .None, .Some(streamHandler), onFlush)
+		self.FeedInternal(input, var pool, .None, .Some(streamHandler), onFlush, .None)
 	}
 
 	fun FlushOut(var self, onFlush: (Slice[U8]) -> Unit, var flushCount: I64) {
@@ -211,6 +230,7 @@ def HttpConnEngine {
 		handlerOpt: ?HttpHandlerFn,
 		streamHandlerOpt: ?StreamBodyHandlerFn,
 		onFlush: (Slice[U8]) -> Unit,
+		onFlushVectoredOpt: ?((Slice[Slice[U8]]) -> Unit),
 	) -> EngineStepResult {
 		var pos: I64 = 0
 		let n = input.Len()
@@ -296,6 +316,7 @@ def HttpConnEngine {
 									handlerOpt,
 									streamHandlerOpt,
 									onFlush,
+									onFlushVectoredOpt,
 									var flushCount,
 									var completed,
 								)
@@ -362,6 +383,7 @@ def HttpConnEngine {
 									handlerOpt,
 									streamHandlerOpt,
 									onFlush,
+									onFlushVectoredOpt,
 									var flushCount,
 									var completed,
 								)
@@ -396,6 +418,7 @@ def HttpConnEngine {
 								handlerOpt,
 								streamHandlerOpt,
 								onFlush,
+								onFlushVectoredOpt,
 								var flushCount,
 								var completed,
 							)
@@ -417,6 +440,7 @@ def HttpConnEngine {
 								handlerOpt,
 								streamHandlerOpt,
 								onFlush,
+								onFlushVectoredOpt,
 								var flushCount,
 								var completed,
 							)
@@ -431,6 +455,7 @@ def HttpConnEngine {
 								handlerOpt,
 								streamHandlerOpt,
 								onFlush,
+								onFlushVectoredOpt,
 								var flushCount,
 								var completed,
 							)
@@ -457,6 +482,7 @@ def HttpConnEngine {
 		handlerOpt: ?HttpHandlerFn,
 		streamHandlerOpt: ?StreamBodyHandlerFn,
 		onFlush: (Slice[U8]) -> Unit,
+		onFlushVectoredOpt: ?((Slice[Slice[U8]]) -> Unit),
 		var flushCount: I64,
 		var completed: I64,
 	) {
@@ -485,6 +511,89 @@ def HttpConnEngine {
 
 		let upgraded = ctx.IsUpgradeRequested() || ctx.IsHijackRequested()
 		let keepAlive = if upgraded { false } else { ctx.KeepAlive() }
+
+		// SendFile path (cross-platform Sans-IO / WASI fallback using bounded std.fs.File chunks).
+		match ctx.PendingSendFile() {
+			.Some(spec) => {
+				self.FlushOut(onFlush, var flushCount)
+				match SendFileHttpFallback(ctx, spec, self.cfg.serverHeader, chunk => {
+					onFlush(chunk)
+					.Ok(.())
+				}) {
+					.Ok(_) => {
+						flushCount += 1
+					}
+					.Err(err) => {
+						self.outBuf.Clear()
+						EncodeErrorResponse(err.statusCode, err.message, self.cfg.serverHeader, self.outBuf)
+						pool.Release(var ctx)
+						self.FlushOut(onFlush, var flushCount)
+						self.phase = .Closed
+						return
+					}
+				}
+				self.requestsHandled += 1
+				completed += 1
+				pool.Release(var ctx)
+				if !keepAlive {
+					self.phase = .Closed
+				} else {
+					self.phase = .ReadingHead
+				}
+				return
+			}
+			.None => {}
+		}
+
+		// Zero-copy vectored flush when caller supplied `onFlushVectored` and Gate 4 flushes immediately.
+		let bodyLen = ctx.RespBody().Len()
+		let shouldFlush = ShouldFlushNow(
+			keepAlive,
+			bufferedInputRemaining,
+			self.outBuf.Len() + bodyLen,
+			self.cfg.flushThreshold,
+		)
+		match onFlushVectoredOpt {
+			.Some(onVec) => {
+				if !upgraded && shouldFlush && bodyLen > 0 {
+					let headStart = self.outBuf.Len()
+					match EncodeResponseVectored(ctx, self.cfg.serverHeader, self.outBuf) {
+						.Ok(bodySlice) => {
+							if bodySlice.Len() > 0 {
+								let pair: Array[Slice[U8], 2] = [self.outBuf.AsSlice(), bodySlice]
+								onVec(pair.AsSlice())
+							} else {
+								let single: Array[Slice[U8], 1] = [self.outBuf.AsSlice()]
+								onVec(single.AsSlice())
+							}
+							self.outBuf.Clear()
+							flushCount += 1
+							self.requestsHandled += 1
+							completed += 1
+							pool.Release(var ctx)
+							if !keepAlive {
+								self.phase = .Closed
+							} else {
+								self.phase = .ReadingHead
+							}
+							return
+						}
+						.Err(err) => {
+							if headStart == 0 {
+								self.outBuf.Clear()
+							}
+							self.outBuf.Clear()
+							EncodeErrorResponse(err.statusCode, err.message, self.cfg.serverHeader, self.outBuf)
+							pool.Release(var ctx)
+							self.FlushOut(onFlush, var flushCount)
+							self.phase = .Closed
+							return
+						}
+					}
+				}
+			}
+			.None => {}
+		}
 
 		match EncodeResponse(ctx, self.cfg.serverHeader, self.outBuf) {
 			.Ok(_) => {}

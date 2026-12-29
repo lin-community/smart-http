@@ -1,0 +1,284 @@
+//! Live loopback network E2E tests for `SmartHttpServer` zero-copy vectored writes
+//! (`smart_socket.Session.WriteVectoredPair` / `TcpStream.WriteAllVectored`) and
+//! `SendFile` (kernel zero-copy on TCP + chunked `std.fs.File` fallback on TLS 1.3).
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import bytes
+import std.fs
+import std.net
+import std.testing
+import std.time
+import tls
+
+fun ReadHttpResponseExact(var tcp: net.TcpStream) -> struct(String, List[U8]) ! String {
+	tcp.SetReadTimeout(time.Duration.FromMillis(5_000))
+	let buf = List[U8].WithCapacity(4096)
+	var headerEnd: I64 = -1
+	for headerEnd < 0 {
+		match tcp.Read(buf, 4096) {
+			.Ok(n) => {
+				if n == 0 {
+					return .Err("eof before headers")
+				}
+				headerEnd = bytes.FindBytesSlice(buf.AsSlice(), b"\r\n\r\n")
+			}
+			.Err(e) => return .Err(e.message)
+		}
+	}
+	let headerStr = String.FromBytes(buf.AsSlice()[0..headerEnd])
+	let bodyStart = headerEnd + 4
+	var contentLen: I64 = 0
+	let clIdx = bytes.FindBytesSlice(buf.AsSlice()[0..headerEnd], b"Content-Length: ")
+	if clIdx >= 0 {
+		var p = clIdx + 16
+		for p < headerEnd {
+			let c = buf[p]
+			if c >= b'0' && c <= b'9' {
+				contentLen = contentLen * 10 + (c - b'0') as I64
+				p += 1
+			} else {
+				break
+			}
+		}
+	}
+	// For HEAD or 204 responses, caller handles body length accordingly; here check 204.
+	if headerStr.Contains(" 204 ") {
+		contentLen = 0
+	}
+	let wantTotal = bodyStart + contentLen
+	for buf.Len() < wantTotal {
+		let rem = wantTotal - buf.Len()
+		let step = if rem > 32_768 { 32_768 } else { rem }
+		match tcp.Read(buf, step) {
+			.Ok(n) => {
+				if n == 0 {
+					return .Err("eof mid-body: got " + (buf.Len() - bodyStart).ToString() + "/" + contentLen.ToString())
+				}
+			}
+			.Err(e) => return .Err(e.message)
+		}
+	}
+	let body = List[U8].WithCapacity(contentLen)
+	if contentLen > 0 {
+		bytes.AppendSlice(body, buf.AsSlice()[bodyStart..wantTotal])
+	}
+	.Ok(.(headerStr, body))
+}
+
+@Test
+fun TestNetVectoredHeaderBodyEmptyLargeAndSendFile(t: ^testing.Test) {
+	let tmpPath = "/tmp/smart_http_net_sendfile_test.bin"
+	let fileData = MakeHttpPattern(98_304, 43u8)
+	_ = t.AssertOk(fs.WriteBytes(tmpPath, fileData.AsSlice()))
+	defer {
+		_ = fs.Remove(tmpPath)
+	}
+
+	let largeBody = MakeHttpPattern(262_144, 19u8)
+	var router = RadixRouter.New()
+	_ = t.AssertOk(router.Get("/vec-small") { var ctx =>
+		ctx.SetHeader("X-Vec", "yes")
+		ctx.Text(200, "vectored-small-ok")
+	})
+	_ = t.AssertOk(router.Get("/empty") { var ctx => ctx.Text(200, "") })
+	_ = t.AssertOk(router.Get("/nocontent") { var ctx => ctx.SetStatus(204) })
+	_ = t.AssertOk(router.Get("/large") { var ctx =>
+		ctx.Bytes(200, "application/octet-stream", largeBody.AsSlice())
+	})
+	_ = t.AssertOk(router.Get("/file") { var ctx =>
+		match ctx.SendFile(tmpPath, "application/octet-stream") {
+			.Ok(_) => {}
+			.Err(e) => ctx.Text(e.statusCode, e.message)
+		}
+	})
+	_ = t.AssertOk(router.Get("/file-range") { var ctx =>
+		match ctx.SendFileRange(206, tmpPath, 2048, 32_768, "application/octet-stream") {
+			.Ok(_) => {}
+			.Err(e) => ctx.Text(e.statusCode, e.message)
+		}
+	})
+	_ = t.AssertOk(router.Get("/after") { var ctx => ctx.Text(200, "keepalive-alive") })
+
+	var srv = SmartHttpServer.FromRouter(HttpServerConfig.Default(), router)
+	_ = t.AssertOk(srv.Listen("127.0.0.1", 0u16))
+	_ = t.AssertOk(srv.Start())
+
+	var cli = ConnectLoopback(t, srv.BoundPort())
+
+	// 1. Small vectored header+body
+	_ = t.AssertOk(WriteAllTcp(var cli, b"GET /vec-small HTTP/1.1\r\nHost: zc.local\r\n\r\n"))
+	let .(h1, b1) = t.AssertOk(ReadHttpResponseExact(var cli))
+	t.Assert(h1.Contains("HTTP/1.1 200 OK"))
+	t.Assert(h1.Contains("X-Vec: yes"))
+	t.Equal(String.FromBytes(b1.AsSlice()), "vectored-small-ok")
+
+	// 2. Empty body (200 OK, Content-Length: 0) and 204 No Content on same keep-alive socket
+	_ = t.AssertOk(WriteAllTcp(var cli, b"GET /empty HTTP/1.1\r\nHost: zc.local\r\n\r\n"))
+	let .(h2, b2) = t.AssertOk(ReadHttpResponseExact(var cli))
+	t.Assert(h2.Contains("Content-Length: 0"))
+	t.Equal(b2.Len(), 0)
+
+	_ = t.AssertOk(WriteAllTcp(var cli, b"GET /nocontent HTTP/1.1\r\nHost: zc.local\r\n\r\n"))
+	let .(h3, b3) = t.AssertOk(ReadHttpResponseExact(var cli))
+	t.Assert(h3.Contains("204 No Content"))
+	t.Equal(b3.Len(), 0)
+
+	// 3. Large 256 KiB vectored body (WriteVectoredPair -> TcpStream.WriteAllVectored, zero heap concat!)
+	_ = t.AssertOk(WriteAllTcp(var cli, b"GET /large HTTP/1.1\r\nHost: zc.local\r\n\r\n"))
+	let .(h4, b4) = t.AssertOk(ReadHttpResponseExact(var cli))
+	t.Assert(h4.Contains("Content-Length: 262144"))
+	t.Equal(b4.Len(), 262_144)
+	var i: I64 = 0
+	for i < largeBody.Len() {
+		if b4[i] != largeBody[i] {
+			t.Fail("large TCP vectored response mismatch at " + i.ToString())
+			break
+		}
+		i += 1
+	}
+
+	// 4. Full 96 KiB kernel zero-copy SendFile over Plain TCP
+	_ = t.AssertOk(WriteAllTcp(var cli, b"GET /file HTTP/1.1\r\nHost: zc.local\r\n\r\n"))
+	let .(h5, b5) = t.AssertOk(ReadHttpResponseExact(var cli))
+	t.Assert(h5.Contains("HTTP/1.1 200 OK"))
+	t.Assert(h5.Contains("Content-Length: 98304"))
+	t.Equal(b5.Len(), 98_304)
+	i = 0
+	for i < fileData.Len() {
+		if b5[i] != fileData[i] {
+			t.Fail("TCP SendFile full mismatch at " + i.ToString())
+			break
+		}
+		i += 1
+	}
+
+	// 5. Partial 206 SendFileRange [2048..34816] on the SAME keep-alive connection
+	_ = t.AssertOk(WriteAllTcp(var cli, b"GET /file-range HTTP/1.1\r\nHost: zc.local\r\n\r\n"))
+	let .(h6, b6) = t.AssertOk(ReadHttpResponseExact(var cli))
+	t.Assert(h6.Contains("HTTP/1.1 206 Partial Content"))
+	t.Assert(h6.Contains("Content-Length: 32768"))
+	t.Equal(b6.Len(), 32_768)
+	i = 0
+	for i < 32_768 {
+		if b6[i] != fileData[2048 + i] {
+			t.Fail("TCP SendFileRange mismatch at " + i.ToString())
+			break
+		}
+		i += 1
+	}
+
+	// 6. Follow-up request proves HTTP/1.1 keep-alive stayed 100% synced after SendFile!
+	_ = t.AssertOk(WriteAllTcp(var cli, b"GET /after HTTP/1.1\r\nHost: zc.local\r\nConnection: close\r\n\r\n"))
+	let .(h7, b7) = t.AssertOk(ReadHttpResponseExact(var cli))
+	t.Assert(h7.Contains("Connection: close"))
+	t.Equal(String.FromBytes(b7.AsSlice()), "keepalive-alive")
+
+	cli.Close()
+	srv.Shutdown()
+}
+
+@Test
+fun TestNetSendFileFastPathDirectTcpAndTlsFallback(t: ^testing.Test) {
+	let tmpPath = "/tmp/smart_http_tls_sendfile_test.bin"
+	let fileData = MakeHttpPattern(48_000, 71u8)
+	_ = t.AssertOk(fs.WriteBytes(tmpPath, fileData.AsSlice()))
+	defer {
+		_ = fs.Remove(tmpPath)
+	}
+
+	// 1. Direct `SendFileTcpFastPath` on raw `std.net.TcpStream`
+	let lnAddr = t.AssertSome(net.SocketAddr.Parse("127.0.0.1:0"))
+	var ln = t.AssertOk(net.TcpListener.Listen(lnAddr))
+	let lnPort = ln.Port()
+	let sentCh = Channel[I64].New(1)
+	let srvTask = spawn {
+		match ln.Accept() {
+			.Ok(conn) => {
+				var c = conn
+				var ctx = RequestCtx.New(1)
+				ctx.SetKeepAlive(false)
+				_ = ctx.SendFile(tmpPath, "application/octet-stream")
+				let spec = match ctx.PendingSendFile() {
+					.Some(sp) => sp
+					.None => SendFileSpec{ path: tmpPath; offset: 0; count: 48_000 }
+				}
+				let n = match SendFileTcpFastPath(var c, ctx, spec, "smart-http/0.1") {
+					.Ok(v) => v
+					.Err(_) => -1
+				}
+				c.Close()
+				_ = sentCh.TrySend(n)
+			}
+			.Err(_) => {
+				_ = sentCh.TrySend(-1)
+			}
+		}
+	}
+	var rawCli = ConnectLoopback(t, lnPort)
+	let .(rawH, rawB) = t.AssertOk(ReadHttpResponseExact(var rawCli))
+	t.Assert(rawH.Contains("HTTP/1.1 200 OK"))
+	t.Assert(rawH.Contains("Content-Length: 48000"))
+	t.Equal(rawB.Len(), 48_000)
+	var i: I64 = 0
+	for i < 48_000 {
+		if rawB[i] != fileData[i] {
+			t.Fail("SendFileTcpFastPath mismatch at " + i.ToString())
+			break
+		}
+		i += 1
+	}
+	rawCli.Close()
+	_ = srvTask.Join()
+	ln.Close()
+	match sentCh.RecvTimeoutMs(2_000) {
+		.Ok(n) => t.Equal(n, 48_000)
+		_ => t.Fail("missing SendFileTcpFastPath sent count")
+	}
+
+	// 2. Live HTTPS (TLS 1.3 CustomTransport) SendFile + Vectored header+body clean fallback!
+	let tlsSrvCfg = t.AssertOk(tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]))
+	var tlsRouter = RadixRouter.New()
+	_ = t.AssertOk(tlsRouter.Get("/tls-file") { var ctx =>
+		match ctx.SendFile(tmpPath, "application/octet-stream") {
+			.Ok(_) => {}
+			.Err(e) => ctx.Text(e.statusCode, e.message)
+		}
+	})
+	var tlsSrv = SmartHttpServer.FromRouter(HttpServerConfig.Default(), tlsRouter)
+		.WithTls(tlsSrvCfg)
+	_ = t.AssertOk(tlsSrv.Listen("127.0.0.1", 0u16))
+	_ = t.AssertOk(tlsSrv.Start())
+
+	var cliTlsCfg = tls.TlsClientConfig.Default()
+	cliTlsCfg.serverName = "localhost"
+	cliTlsCfg.insecureSkipVerify = true
+	var ts = t.AssertOk(tls.TlsClient.Connect("127.0.0.1", tlsSrv.BoundPort() as I64, cliTlsCfg))
+	_ = t.AssertOk(ts.WriteString("GET /tls-file HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"))
+	let tlsWire = List[U8].WithCapacity(49_000)
+	for true {
+		let chunk = t.AssertOk(ts.Read(8192))
+		if chunk.Len() == 0 {
+			break
+		}
+		bytes.AppendSlice(tlsWire, chunk.AsSlice())
+	}
+	ts.Close()
+	tlsSrv.Shutdown()
+
+	let sep = bytes.FindBytesSlice(tlsWire.AsSlice(), b"\r\n\r\n")
+	t.Assert(sep > 0)
+	let tlsHdr = String.FromBytes(tlsWire.AsSlice()[0..sep])
+	t.Assert(tlsHdr.Contains("HTTP/1.1 200 OK"))
+	t.Assert(tlsHdr.Contains("Content-Length: 48000"))
+	let tlsBody = tlsWire.AsSlice()[sep + 4..tlsWire.Len()]
+	t.Equal(tlsBody.Len(), 48_000)
+	i = 0
+	for i < 48_000 {
+		if tlsBody[i] != fileData[i] {
+			t.Fail("TLS SendFile fallback mismatch at " + i.ToString())
+			break
+		}
+		i += 1
+	}
+}

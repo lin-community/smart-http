@@ -76,10 +76,13 @@ pub fun AppendHexI64(out: List[U8], n: I64) {
 	}
 }
 
-/// Encodes `ctx`'s HTTP/1.1 response directly into `out`, enforcing CRLF header-splitting protection.
-pub fun EncodeResponse(ctx: RequestCtx, serverHeader: String, out: List[U8]) -> Unit ! HttpError {
+/// Encodes ONLY `ctx`'s HTTP/1.1 response status-line and headers (with explicit `bodyLen`) directly
+/// into `out`, enforcing CRLF header-splitting protection.
+///
+/// Returns `.Ok(true)` if the caller should transmit the `bodyLen`-byte response body after `out`,
+/// or `.Ok(false)` when no body is permitted (`1xx`/`204`/`304`/`HEAD`/empty body).
+pub fun EncodeResponseHead(ctx: RequestCtx, serverHeader: String, bodyLen: I64, out: List[U8]) -> Bool ! HttpError {
 	let status = ctx.StatusCode()
-	let body = ctx.RespBody()
 	let isNoBodyStatus = (status >= 100 && status < 200) || status == 204 || status == 304
 	let isHeadReq = match ctx.Method() {
 		.Head => true
@@ -128,7 +131,7 @@ pub fun EncodeResponse(ctx: RequestCtx, serverHeader: String, out: List[U8]) -> 
 
 	if !isNoBodyStatus && !hasContentLength && !hasTransferEncoding {
 		bytes.AppendString(out, "Content-Length: ")
-		AppendDecimalI64(out, body.Len())
+		AppendDecimalI64(out, bodyLen)
 		bytes.AppendString(out, "\r\n")
 	}
 
@@ -141,7 +144,22 @@ pub fun EncodeResponse(ctx: RequestCtx, serverHeader: String, out: List[U8]) -> 
 	}
 
 	bytes.AppendString(out, "\r\n")
-	if !isNoBodyStatus && !isHeadReq && body.Len() > 0 {
+	.Ok(!isNoBodyStatus && !isHeadReq && bodyLen > 0)
+}
+
+/// Encodes `ctx`'s HTTP/1.1 response headers into `headOut` and returns a zero-copy slice view of
+/// the response body (`b""` for `HEAD` / `1xx` / `204` / `304` / empty body) for vectored I/O.
+pub fun EncodeResponseVectored(ctx: RequestCtx, serverHeader: String, headOut: List[U8]) -> Slice[U8] ! HttpError {
+	let body = ctx.RespBody()
+	let shouldSendBody = try EncodeResponseHead(ctx, serverHeader, body.Len(), headOut)
+	if shouldSendBody { .Ok(body) } else { .Ok(b"") }
+}
+
+/// Encodes `ctx`'s HTTP/1.1 response directly into `out`, enforcing CRLF header-splitting protection.
+pub fun EncodeResponse(ctx: RequestCtx, serverHeader: String, out: List[U8]) -> Unit ! HttpError {
+	let body = ctx.RespBody()
+	let shouldSendBody = try EncodeResponseHead(ctx, serverHeader, body.Len(), out)
+	if shouldSendBody {
 		bytes.AppendSlice(out, body)
 	}
 	.Ok(.())

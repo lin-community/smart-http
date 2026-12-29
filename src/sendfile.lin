@@ -1,0 +1,87 @@
+//! Cross-platform pure-Lin `SendFile` streaming fallback (works on native, Linux, and `wasm32-wasi`).
+//!
+//! On plain TCP sockets, `SmartHttpServer` and `SendFileTcpFastPath` use kernel zero-copy
+//! `std.net.TcpStream.SendFile`; on TLS, TLCP, `CustomTransport`, Sans-IO, and `wasm32-wasi`,
+//! these helpers stream files in bounded 32 KiB chunks via `std.fs.File`.
+
+import std.fs
+
+const SENDFILE_CHUNK_BYTES: I64 = 32_768
+
+/// Streams up to `count` bytes (`count < 0` = until EOF) from `path` starting at `offset` in bounded
+/// 32 KiB chunks, invoking `onChunk` for each non-empty chunk read.
+pub fun StreamFileChunks(
+	path: String,
+	offset: I64,
+	count: I64,
+	onChunk: (Slice[U8]) -> Unit ! HttpError,
+) -> I64 ! HttpError {
+	if path.Len() == 0 {
+		return .Err(HttpError.BadRequest("sendfile path is empty"))
+	}
+	if offset < 0 {
+		return .Err(HttpError.BadRequest("sendfile offset must be >= 0"))
+	}
+	var file = match fs.File.Open(path) {
+		.Ok(f) => f
+		.Err(e) => match e.kind {
+			.NotFound => return .Err(HttpError.New(.NotFound, 404, "file not found: " + path))
+			_ => return .Err(HttpError.New(.Io, 500, e.message))
+		}
+	}
+	defer {
+		file.Close()
+	}
+	if count == 0 {
+		return .Ok(0)
+	}
+	if offset > 0 {
+		match file.Seek(.Start(offset)) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(HttpError.New(.Io, 500, e.message))
+		}
+	}
+	let chunkBuf = List[U8].WithCapacity(SENDFILE_CHUNK_BYTES)
+	var sent: I64 = 0
+	var remaining = count
+	for count < 0 || remaining > 0 {
+		let want = if count < 0 || remaining > SENDFILE_CHUNK_BYTES {
+			SENDFILE_CHUNK_BYTES
+		} else {
+			remaining
+		}
+		chunkBuf.Clear()
+		let n = match file.Read(chunkBuf, want) {
+			.Ok(got) => got
+			.Err(e) => return .Err(HttpError.New(.Io, 500, e.message))
+		}
+		if n == 0 {
+			break
+		}
+		try onChunk(chunkBuf.AsSlice())
+		sent += n
+		if count > 0 {
+			remaining -= n
+		}
+	}
+	.Ok(sent)
+}
+
+/// Encodes `ctx`'s HTTP response headers for `spec` and streams the file body via bounded `std.fs.File`
+/// chunks into `onWrite` (100% pure-Lin, works on native, TLS, Sans-IO, and `wasm32-wasi`).
+///
+/// Returns total file body bytes transferred (`0` for `HEAD` / `204` / `304` / empty file).
+pub fun SendFileHttpFallback(
+	ctx: RequestCtx,
+	spec: SendFileSpec,
+	serverHeader: String,
+	onWrite: (Slice[U8]) -> Unit ! HttpError,
+) -> I64 ! HttpError {
+	let head = List[U8].WithCapacity(256)
+	let shouldSendBody = try EncodeResponseHead(ctx, serverHeader, spec.count, head)
+	try onWrite(head.AsSlice())
+	if !shouldSendBody {
+		return .Ok(0)
+	}
+	StreamFileChunks(spec.path, spec.offset, spec.count, onWrite)
+}

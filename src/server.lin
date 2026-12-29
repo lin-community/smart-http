@@ -781,8 +781,99 @@ fun BuildHttpProcessor(rt: ^SharedHttpRuntime) -> smart_socket.MessageProcessor[
 						}
 					}
 
-					// 6. Standard HTTP/1.1 response encode + Gate 3 pool reset/zeroize + Gate 4 flush policy.
+					// 6. Standard HTTP/1.1 response dispatch:
+					//    - SendFile fast path (kernel `TcpStream.SendFile` on TCP, chunked `std.fs.File` on TLS/TLCP)
+					//    - Zero-copy vectored write (`smart_socket.Session.WriteVectoredPair`) for non-empty immediate flushes
+					//    - Gate 4 pipelined coalescing into `outBuf` for small pipelined batches
 					let keepAlive = ctx.KeepAlive()
+					match ctx.PendingSendFile() {
+						.Some(spec) => {
+							FlushConnOut(session, st)
+							var head = List[U8].WithCapacity(256)
+							match EncodeResponseHead(ctx, (*rt).cfg.serverHeader, spec.count, head) {
+								.Ok(shouldSendBody) => {
+									_ = session.WriteOwned(var head)
+									if shouldSendBody {
+										_ = session.SendFile(spec.path, spec.offset, spec.count)
+									}
+								}
+								.Err(err) => {
+									(*st).outBuf.Clear()
+									EncodeErrorResponse(
+										err.statusCode,
+										err.message,
+										(*rt).cfg.serverHeader,
+										(*st).outBuf,
+									)
+									ReleasePooledCtx(rt, ctx)
+									FlushConnOut(session, st)
+									(*st).phase = .Closed
+									session.Close(false)
+									return
+								}
+							}
+							(*st).requestsHandled += 1
+							ReleasePooledCtx(rt, ctx)
+							if !keepAlive {
+								(*st).phase = .Closed
+								session.Close(false)
+							} else {
+								(*st).phase = .ReadingHead
+							}
+							return
+						}
+						.None => {}
+					}
+
+					let bodyLen = ctx.RespBody().Len()
+					let flushNow = ShouldFlushNow(
+						keepAlive,
+						bufferedRemaining,
+						(*st).outBuf.Len() + bodyLen + 256,
+						(*rt).cfg.flushThreshold,
+					)
+					if flushNow && bodyLen > 0 {
+						var head = if (*st).outBuf.Len() == 0 {
+							List[U8].WithCapacity(256)
+						} else {
+							let prevLen = (*st).outBuf.Len()
+							let combinedHead = List[U8].WithCapacity(prevLen + 256)
+							combinedHead.AppendSlice((*st).outBuf.AsSlice())
+							(*st).outBuf.Clear()
+							(*st).hasPendingOut = false
+							combinedHead
+						}
+						match EncodeResponseHead(ctx, (*rt).cfg.serverHeader, bodyLen, head) {
+							.Ok(shouldSendBody) => {
+								if shouldSendBody {
+									var body = ctx.TakeRespBody()
+									_ = session.WriteVectoredPair(var head, var body)
+								} else {
+									_ = session.WriteOwned(var head)
+								}
+							}
+							.Err(err) => {
+								(*st).outBuf.Clear()
+								EncodeErrorResponse(err.statusCode, err.message, (*rt).cfg.serverHeader, (*st).outBuf)
+								ReleasePooledCtx(rt, ctx)
+								FlushConnOut(session, st)
+								(*st).phase = .Closed
+								session.Close(false)
+								return
+							}
+						}
+						(*st).requestsHandled += 1
+						// Gate 3: Reset and zeroize ALL sensitive buffers before pool reuse!
+						ReleasePooledCtx(rt, ctx)
+						if !keepAlive {
+							(*st).phase = .Closed
+							session.Close(false)
+						} else {
+							(*st).phase = .ReadingHead
+						}
+						return
+					}
+
 					match EncodeResponse(ctx, (*rt).cfg.serverHeader, (*st).outBuf) {
 						.Ok(_) => {
 							(*st).hasPendingOut = (*st).outBuf.Len() > 0

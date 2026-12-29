@@ -1,6 +1,7 @@
 //! Reusable pooled `RequestCtx` with full reset and explicit zeroization of sensitive buffers (Gate 3).
 
 import bytes
+import std.fs
 
 /// HTTP request method.
 pub enum HttpMethod {
@@ -160,6 +161,13 @@ pub struct KeyValue {
 	pub value: String
 }
 
+/// Pending zero-copy static file transfer specification attached to a `RequestCtx`.
+pub struct SendFileSpec {
+	pub path: String
+	pub offset: I64
+	pub count: I64
+}
+
 /// Explicitly overwrites every byte of `buf` with `0u8` and clears its length.
 ///
 /// Returns the number of bytes overwritten.
@@ -232,6 +240,7 @@ pub struct RequestCtx {
 	statusCode: I64
 	respHeaders: List[HeaderEntry]
 	respBodyBuf: List[U8]
+	sendFile: ?SendFileSpec
 	respChunked: Bool
 	respHandled: Bool
 	upgradeRequested: Bool
@@ -273,6 +282,7 @@ def RequestCtx {
 			statusCode: 200
 			respHeaders: List[HeaderEntry].WithCapacity(8)
 			respBodyBuf: List[U8].WithCapacity(1024)
+			sendFile: .None
 			respChunked: false
 			respHandled: false
 			upgradeRequested: false
@@ -650,6 +660,7 @@ def RequestCtx {
 
 	/// Writes a `text/plain; charset=utf-8` response with status `code`.
 	pub fun Text(var self, code: I64, text: String) {
+		self.sendFile = .None
 		self.SetStatus(code)
 		self.SetContentType("text/plain; charset=utf-8")
 		self.respBodyBuf.Clear()
@@ -658,6 +669,7 @@ def RequestCtx {
 
 	/// Writes an `application/json; charset=utf-8` response with status `code`.
 	pub fun Json(var self, code: I64, jsonText: String) {
+		self.sendFile = .None
 		self.SetStatus(code)
 		self.SetContentType("application/json; charset=utf-8")
 		self.respBodyBuf.Clear()
@@ -666,15 +678,79 @@ def RequestCtx {
 
 	/// Writes raw `data` with `contentType` and status `code`.
 	pub fun Bytes(var self, code: I64, contentType: String, data: Slice[U8]) {
+		self.sendFile = .None
 		self.SetStatus(code)
 		self.SetContentType(contentType)
 		self.respBodyBuf.Clear()
 		self.WriteBytes(data)
 	}
 
+	/// Schedules a zero-copy static file response for the full regular file at `path` (`200 OK`).
+	///
+	/// Plain TCP connections transmit the body via kernel `std.net.TcpStream.SendFile`;
+	/// TLS, TLCP, `CustomTransport`, and `wasm32-wasi` fall back cleanly to bounded chunked `std.fs.File` streaming.
+	pub fun SendFile(var self, path: String, contentType: String) -> Unit ! HttpError {
+		self.SendFileRange(200, path, 0, -1, contentType)
+	}
+
+	/// Schedules a zero-copy file range response (`count < 0` sends from `offset` until EOF) with status `code`.
+	pub fun SendFileRange(
+		var self,
+		code: I64,
+		path: String,
+		offset: I64,
+		count: I64,
+		contentType: String,
+	) -> Unit ! HttpError {
+		if path.Len() == 0 {
+			return .Err(HttpError.BadRequest("sendfile path is empty"))
+		}
+		if offset < 0 {
+			return .Err(HttpError.BadRequest("sendfile offset must be >= 0"))
+		}
+		let meta = match fs.Stat(path) {
+			.Ok(m) => m
+			.Err(e) => match e.kind {
+				.NotFound => return .Err(HttpError.New(.NotFound, 404, "file not found: " + path))
+				_ => return .Err(HttpError.New(.Io, 500, e.message))
+			}
+		}
+		if !meta.isFile {
+			return .Err(HttpError.BadRequest("sendfile target is not a regular file"))
+		}
+		let effectiveCount = if offset >= meta.size {
+			0
+		} else if count < 0 || offset + count > meta.size {
+			meta.size - offset
+		} else {
+			count
+		}
+		self.SetStatus(code)
+		if contentType.Len() > 0 {
+			self.SetContentType(contentType)
+		}
+		self.respBodyBuf.Clear()
+		self.sendFile = .Some(SendFileSpec{ path: path; offset: offset; count: effectiveCount })
+		self.respHandled = true
+		.Ok(.())
+	}
+
+	/// Returns the pending `SendFileSpec`, if this response streams a file.
+	pub fun PendingSendFile(self) -> ?SendFileSpec {
+		self.sendFile
+	}
+
 	/// Returns a read-only slice view of the queued response body bytes.
 	pub fun RespBody(self) -> Slice[U8] {
 		self.respBodyBuf.AsSlice()
+	}
+
+	/// Transfers ownership of the queued response body buffer with zero copying so callers can
+	/// submit `[headers, body]` directly via vectored I/O without concatenating large bodies.
+	pub fun TakeRespBody(var self) -> List[U8] {
+		let taken = self.respBodyBuf
+		self.respBodyBuf = List[U8].New()
+		taken
 	}
 
 	/// Overrides whether the connection remains keep-alive after this response.
@@ -828,6 +904,7 @@ def RequestCtx {
 		self.bodyTruncated = false
 		self.bodyStreamed = false
 		self.statusCode = 200
+		self.sendFile = .None
 		self.respChunked = false
 		self.respHandled = false
 		self.upgradeRequested = false
@@ -848,6 +925,10 @@ def RequestCtx {
 			self.peerSubject.Len() == 0 && self.upgradeProtocol.Len() == 0 &&
 			!self.upgradeRequested && !self.hijackRequested && self.statusCode == 200 &&
 			self.contentLength == -1 && !self.isChunked &&
+			(match self.sendFile {
+			.None => true
+			.Some(_) => false
+		}) &&
 			(match self.userValues {
 			.None => true
 			.Some(_) => false

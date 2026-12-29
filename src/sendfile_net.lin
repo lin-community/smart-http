@@ -1,0 +1,58 @@
+//! Native TCP kernel zero-copy `SendFile` fast-path helpers (`std.net.TcpStream.SendFile` and
+//! `smart_socket.HijackedConn.SendFile`, with automatic TLS/custom fallback).
+
+@file:When(BuildTarget.HAS_NET)
+
+import smart_socket
+import std.net
+
+/// Encodes `ctx`'s HTTP/1.1 response headers directly onto `tcp` and transfers the file body via
+/// kernel zero-copy `std.net.TcpStream.SendFile` (`sendfile(2)` / `TransmitFile`).
+///
+/// Leaves `tcp` open for HTTP/1.1 keep-alive reuse and returns total file body bytes sent.
+pub fun SendFileTcpFastPath(
+	var tcp: net.TcpStream,
+	ctx: RequestCtx,
+	spec: SendFileSpec,
+	serverHeader: String,
+) -> I64 ! HttpError {
+	let head = List[U8].WithCapacity(256)
+	let shouldSendBody = try EncodeResponseHead(ctx, serverHeader, spec.count, head)
+	let hdrSlices: Array[Slice[U8], 1] = [head.AsSlice()]
+	match tcp.WriteAllVectored(hdrSlices.AsSlice()) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(HttpError.New(.Io, 500, e.message))
+	}
+	if !shouldSendBody {
+		return .Ok(0)
+	}
+	match tcp.SendFile(spec.path, spec.offset, spec.count) {
+		.Ok(sent) => .Ok(sent)
+		.Err(e) => .Err(HttpError.New(.Io, 500, e.message))
+	}
+}
+
+/// Sends `ctx`'s HTTP/1.1 response headers and file body over a `smart_socket.HijackedConn`:
+/// uses kernel zero-copy `TcpStream.SendFile` on `.Plain`, and bounded chunked `std.fs.File`
+/// streaming on `.Tls` and `.Custom`.
+pub fun SendFileHijacked(
+	conn: smart_socket.HijackedConn,
+	ctx: RequestCtx,
+	spec: SendFileSpec,
+	serverHeader: String,
+) -> I64 ! HttpError {
+	let head = List[U8].WithCapacity(256)
+	let shouldSendBody = try EncodeResponseHead(ctx, serverHeader, spec.count, head)
+	let hdrSlices: Array[Slice[U8], 1] = [head.AsSlice()]
+	match conn.WriteAllVectored(hdrSlices.AsSlice()) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(HttpError.New(.Io, 500, e.ToString()))
+	}
+	if !shouldSendBody {
+		return .Ok(0)
+	}
+	match conn.SendFile(spec.path, spec.offset, spec.count) {
+		.Ok(sent) => .Ok(sent)
+		.Err(e) => .Err(HttpError.New(.Io, 500, e.ToString()))
+	}
+}
