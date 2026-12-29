@@ -1,6 +1,6 @@
 //! High-performance HTTP/1.1 server built directly on `smart-socket`'s `QuickServer`,
 //! `Protocol`, `SwitchableProtocol`, `SharedBytes`, and `Hijack` with optional community
-//! `tls` (feature `"tls"`) and `tlcp` (feature `"tlcp"`) transports.
+//! `tls` (feature `"with-tls"`) and `tlcp` (feature `"with-tlcp"`) transports.
 //!
 //! Hot-path architecture (v0.1.2):
 //! - Zero global mutex locks per HTTP/1.1 request: `PerConnState` is captured directly by the

@@ -1,15 +1,15 @@
 //! Live loopback network E2E tests for optional community `tls` (TLS 1.3 + mTLS + TLS SendFile)
 //! and `tlcp` (GM/T 0024 SM2 dual-cert) transports.
 
-@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET && BuildTarget.Feature("tls") && BuildTarget.Feature("tlcp"))
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET && BuildTarget.Feature("with-tls") && BuildTarget.Feature("with-tlcp"))
 
 import bytes
-import dep_tlcp as tlcp
-import dep_tls as tls
 import std.encoding
 import std.fs
 import std.testing
 import std.time
+import tlcp
+import tls
 
 fun CertDerToPem(der: List[U8]) -> String {
 	"-----BEGIN CERTIFICATE-----\n" + encoding.Base64Encode(der.AsSlice()) + "\n-----END CERTIFICATE-----\n"

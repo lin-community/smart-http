@@ -1,12 +1,12 @@
 //! Optional community `tlcp` (0.1.4 GM/T 0024 SM2 dual-cert) `CustomTransport` adapters
-//! for `smart-socket` and `SmartHttpServer.WithTlcp` (enabled by default via `"tlcp"`).
+//! for `smart-socket` and `SmartHttpServer.WithTlcp` (enabled by default via `"with-tlcp"`).
 
-@file:When(BuildTarget.HAS_NET && BuildTarget.Feature("tlcp"))
+@file:When(BuildTarget.HAS_NET && BuildTarget.Feature("with-tlcp"))
 
-import dep_tlcp as tlcp
 import smart_socket
 import std.net
 import std.time
+import tlcp
 
 /// Builds a `smart-socket` `CustomTransport` handshake adapter powered by community `tlcp` 0.1.4
 /// (GM/T 0024-2014 TLCP 1.1 SM2 dual-certificate signing + encryption transport & optional mTLS).
