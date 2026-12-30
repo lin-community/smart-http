@@ -1,0 +1,91 @@
+//! 64-round concurrent short-lived `TcpStream.Connect` + HTTP/1.1 request + immediate `Close`
+//! stress test verifying Lin `0.22.0-rc.2` Linux `epoll` `TCP_CLOSE` concurrent connect stability.
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import core.atomic
+import std.net
+import std.sync
+import std.testing
+import std.time
+
+@Test
+fun TestNetConcurrentConnectRequestClose64Rounds(t: ^testing.Test) {
+	var router = RadixRouter.New()
+	_ = t.AssertOk(router.Get("/ping/:id") { var ctx => ctx.Text(200, "pong:" + (ctx.Param("id") ?? "")) })
+	var srv = SmartHttpServer.FromRouter(HttpServerConfig.Default(), router)
+	_ = t.AssertOk(srv.Listen("127.0.0.1", 0u16))
+	_ = t.AssertOk(srv.Start())
+	let port = srv.BoundPort()
+	let addr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), port)
+
+	// 8 concurrent workers x 8 rounds = 64 short-lived Connect -> Request -> Close cycles.
+	let workers: I64 = 8
+	let rounds: I64 = 8
+	let okCount = box atomic.I64.New(0)
+	let wg = sync.WaitGroup.New()
+	var w: I64 = 0
+	for w < workers {
+		let wid = w
+		wg.Add(1)
+		_ = spawn {
+			var r: I64 = 0
+			for r < rounds {
+				let tag = wid.ToString() + "-" + r.ToString()
+				if let .Ok(c0) = net.TcpStream.Connect(addr) {
+					var cli = c0
+					let req = "GET /ping/" + tag + " HTTP/1.1\r\nHost: stress.local\r\nConnection: close\r\n\r\n"
+					if let .Ok(_) = WriteAllTcp(var cli, req.Bytes()) {
+						if let .Ok(resp) = ReadUntilContains(var cli, "pong:" + tag, 4096) {
+							if resp.Contains("HTTP/1.1 200 OK") && resp.Contains("pong:" + tag) {
+								_ = (*okCount).FetchAdd(1)
+							}
+						}
+					}
+					cli.Close()
+				}
+				r += 1
+			}
+			wg.Done()
+		}
+		w += 1
+	}
+	wg.Wait()
+	srv.Shutdown()
+
+	t.Equal((*okCount).Load(), workers * rounds, "all 64 concurrent short-lived HTTP request/close rounds must succeed")
+
+	// Verify 64 concurrent connects to a closed loopback port never deadlock or return premature Ok.
+	var probeLn = t.AssertOk(net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)))
+	let deadPort = t.AssertOk(probeLn.LocalAddr()).port
+	probeLn.Close()
+	let deadAddr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), deadPort)
+
+	let refused = box atomic.I64.New(0)
+	let prematureOk = box atomic.I64.New(0)
+	let wg2 = sync.WaitGroup.New()
+	var w2: I64 = 0
+	for w2 < workers {
+		wg2.Add(1)
+		_ = spawn {
+			var r: I64 = 0
+			for r < rounds {
+				match net.TcpStream.Connect(deadAddr) {
+					.Ok(c0) => {
+						var c = c0
+						_ = (*prematureOk).FetchAdd(1)
+						c.Close()
+					}
+					.Err(_) => _ = (*refused).FetchAdd(1)
+				}
+				r += 1
+			}
+			wg2.Done()
+		}
+		w2 += 1
+	}
+	wg2.Wait()
+
+	t.Equal((*prematureOk).Load(), 0, "closed-port connects must never return premature Ok")
+	t.Equal((*refused).Load(), workers * rounds, "all 64 closed-port connects must fail cleanly")
+}

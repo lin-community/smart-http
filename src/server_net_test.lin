@@ -387,7 +387,7 @@ fun TestNetStreamingLargeBodyAndSwitchableUpgradeAndHijack(t: ^testing.Test) {
 
 @Test
 fun TestNetEmbeddedPerConnCtxZeroLockStatsAndMixedSmallLargePipeline(t: ^testing.Test) {
-	t.Equal(VERSION, "0.2.1")
+	t.Equal(VERSION, "0.2.2")
 
 	let bigPayload = MakeHttpPattern(8192, 61u8)
 	var router = RadixRouter.New()

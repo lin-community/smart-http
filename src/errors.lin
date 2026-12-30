@@ -1,7 +1,7 @@
 //! Errors, HTTP status metadata, resource limits, and server configuration for `smart-http`.
 
 /// Package version matching `lin.toml`.
-pub const VERSION: String = "0.2.1"
+pub const VERSION: String = "0.2.2"
 
 /// Classification of HTTP parsing, framing, limit, security, and transport errors.
 pub enum HttpErrorKind {

@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 env:
-  LIN_VERSION: "0.22.0-rc.1"
+  LIN_VERSION: "0.22.0-rc.2"
 
 jobs:
   check:
@@ -56,7 +56,7 @@ jobs:
         run: lin fmt --check .
 
       - name: Type check
-        run: lin check --deny-warnings .
+        run: lin check --deny-warnings --include-tests .
 
       - name: Run tests
         run: lin test --no-cache -v .
@@ -147,10 +147,15 @@ jobs:
           print("Pure-Lin boundary & SAFETY scan passed.")
           PY
 
-      - name: Hard source file size gate (<=600L)
+      - name: Hard source file size (<=600L) & 0-TODO gate
         if: runner.os == 'Linux'
         shell: bash
         run: |
+          set -euo pipefail
+          if grep -RInE '\b(TODO|FIXME)\b' src --include='*.lin'; then
+            echo "ERROR: TODO/FIXME marker found in source"
+            exit 1
+          fi
           python3 - <<'PY'
           import pathlib, sys
           MAX_LINES = 600
@@ -168,5 +173,15 @@ jobs:
               for b in bad:
                   print(" ", b)
               sys.exit(1)
-          print("Hard <=600L file size gate passed.")
+          print("Hard <=600L & 0-TODO gate passed.")
           PY
+
+      - name: Linux --no-libc static ELF build verification
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          lin check --target x86_64-linux --deny-warnings .
+          lin build --target x86_64-linux --no-libc -o /tmp/smart_http_bench benchmarks/lin_smart_http
+          file /tmp/smart_http_bench | grep -q "statically linked"
+          rm -f /tmp/smart_http_bench
