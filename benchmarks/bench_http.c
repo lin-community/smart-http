@@ -10,13 +10,22 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <sys/event.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
 
+#ifdef __linux__
+#include <sys/epoll.h>
+#else
+#include <sys/event.h>
+#endif
+
 /*
+ * Portable HTTP/1.1 keep-alive & pipelining load generator:
+ *   - Linux: edge-triggered epoll (epoll_create1 / epoll_ctl / epoll_wait)
+ *   - macOS / BSD: edge-triggered kqueue (EV_CLEAR)
+ *
  * Histogram design (exact up to 10s, O(1) record, zero sampling error):
  *   [0 .. 9999]        : 1 us resolution  (0 .. 9,999 us)
  *   [10000 .. 18999]   : 10 us resolution (10,000 .. 99,999 us)
@@ -85,6 +94,102 @@ typedef struct {
     uint64_t hist[HIST_BINS];
 } WorkerArgs;
 
+/* --- Portable Poller Abstraction (Linux epoll / macOS-BSD kqueue) --- */
+
+#ifdef __linux__
+typedef struct epoll_event PollerEvent;
+
+static int poller_create(void) {
+    return epoll_create1(EPOLL_CLOEXEC);
+}
+
+static void poller_add_rw(int ep, Conn *c) {
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.events = EPOLLIN | EPOLLOUT | EPOLLET;
+    ev.data.ptr = c;
+    epoll_ctl(ep, EPOLL_CTL_ADD, c->fd, &ev);
+    c->write_armed = 1;
+}
+
+static void poller_arm_write(int ep, Conn *c) {
+    if (!c->write_armed) {
+        struct epoll_event ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.events = EPOLLIN | EPOLLOUT | EPOLLET;
+        ev.data.ptr = c;
+        epoll_ctl(ep, EPOLL_CTL_MOD, c->fd, &ev);
+        c->write_armed = 1;
+    }
+}
+
+static void poller_disarm_write(int ep, Conn *c) {
+    if (c->write_armed) {
+        struct epoll_event ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.events = EPOLLIN | EPOLLET;
+        ev.data.ptr = c;
+        epoll_ctl(ep, EPOLL_CTL_MOD, c->fd, &ev);
+        c->write_armed = 0;
+    }
+}
+
+static int poller_wait(int ep, PollerEvent *events, int max_events, uint64_t timeout_ns) {
+    int timeout_ms = (int)(timeout_ns / 1000000ULL);
+    if (timeout_ms <= 0 && timeout_ns > 0) timeout_ms = 1;
+    return epoll_wait(ep, events, max_events, timeout_ms);
+}
+
+static inline Conn *ev_conn(const PollerEvent *e) { return (Conn *)e->data.ptr; }
+static inline int ev_is_error(const PollerEvent *e) { return (e->events & EPOLLERR) != 0; }
+static inline int ev_is_write(const PollerEvent *e) { return (e->events & EPOLLOUT) != 0; }
+static inline int ev_is_read(const PollerEvent *e) { return (e->events & (EPOLLIN | EPOLLHUP | EPOLLRDHUP)) != 0; }
+#else
+typedef struct kevent PollerEvent;
+
+static int poller_create(void) {
+    return kqueue();
+}
+
+static void poller_add_rw(int kq, Conn *c) {
+    struct kevent ev[2];
+    EV_SET(&ev[0], c->fd, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, c);
+    EV_SET(&ev[1], c->fd, EVFILT_WRITE, EV_ADD | EV_CLEAR, 0, 0, c);
+    kevent(kq, ev, 2, NULL, 0, NULL);
+    c->write_armed = 1;
+}
+
+static void poller_arm_write(int kq, Conn *c) {
+    if (!c->write_armed) {
+        struct kevent ev;
+        EV_SET(&ev, c->fd, EVFILT_WRITE, EV_ADD | EV_CLEAR, 0, 0, c);
+        kevent(kq, &ev, 1, NULL, 0, NULL);
+        c->write_armed = 1;
+    }
+}
+
+static void poller_disarm_write(int kq, Conn *c) {
+    if (c->write_armed) {
+        struct kevent ev;
+        EV_SET(&ev, c->fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
+        kevent(kq, &ev, 1, NULL, 0, NULL);
+        c->write_armed = 0;
+    }
+}
+
+static int poller_wait(int kq, PollerEvent *events, int max_events, uint64_t timeout_ns) {
+    struct timespec ts;
+    ts.tv_sec = (time_t)(timeout_ns / 1000000000ULL);
+    ts.tv_nsec = (long)(timeout_ns % 1000000000ULL);
+    return kevent(kq, NULL, 0, events, max_events, &ts);
+}
+
+static inline Conn *ev_conn(const PollerEvent *e) { return (Conn *)e->udata; }
+static inline int ev_is_error(const PollerEvent *e) { return (e->flags & EV_ERROR) != 0; }
+static inline int ev_is_write(const PollerEvent *e) { return e->filter == EVFILT_WRITE; }
+static inline int ev_is_read(const PollerEvent *e) { return e->filter == EVFILT_READ; }
+#endif
+
 static int set_nonblock_nodelay(int fd) {
     int fl = fcntl(fd, F_GETFL, 0);
     if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) return -1;
@@ -106,7 +211,7 @@ static void conn_close(Conn *c) {
     c->rlen = 0;
 }
 
-static int conn_start_connect(Conn *c, int kq, const struct sockaddr_in *addr) {
+static int conn_start_connect(Conn *c, int poll_fd, const struct sockaddr_in *addr) {
     conn_close(c);
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
@@ -118,20 +223,12 @@ static int conn_start_connect(Conn *c, int kq, const struct sockaddr_in *addr) {
     c->fd = fd;
     if (rc == 0) {
         c->connecting = 0;
-        struct kevent ev[2];
-        EV_SET(&ev[0], fd, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, c);
-        EV_SET(&ev[1], fd, EVFILT_WRITE, EV_ADD | EV_CLEAR, 0, 0, c);
-        kevent(kq, ev, 2, NULL, 0, NULL);
-        c->write_armed = 1;
+        poller_add_rw(poll_fd, c);
         return 0;
     }
     if (errno == EINPROGRESS) {
         c->connecting = 1;
-        struct kevent ev[2];
-        EV_SET(&ev[0], fd, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, c);
-        EV_SET(&ev[1], fd, EVFILT_WRITE, EV_ADD | EV_CLEAR, 0, 0, c);
-        kevent(kq, ev, 2, NULL, 0, NULL);
-        c->write_armed = 1;
+        poller_add_rw(poll_fd, c);
         return 0;
     }
     close(fd);
@@ -139,7 +236,7 @@ static int conn_start_connect(Conn *c, int kq, const struct sockaddr_in *addr) {
     return -1;
 }
 
-static int conn_try_write(Conn *c, int kq, WorkerArgs *wa, uint64_t now) {
+static int conn_try_write(Conn *c, int poll_fd, WorkerArgs *wa, uint64_t now) {
     if (c->write_off == 0) {
         c->batch_start_ns = now;
     }
@@ -150,23 +247,13 @@ static int conn_try_write(Conn *c, int kq, WorkerArgs *wa, uint64_t now) {
         } else if (n < 0 && errno == EINTR) {
             continue;
         } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            if (!c->write_armed) {
-                struct kevent ev;
-                EV_SET(&ev, c->fd, EVFILT_WRITE, EV_ADD | EV_CLEAR, 0, 0, c);
-                kevent(kq, &ev, 1, NULL, 0, NULL);
-                c->write_armed = 1;
-            }
+            poller_arm_write(poll_fd, c);
             return 0;
         } else {
             return -1;
         }
     }
-    if (c->write_armed) {
-        struct kevent ev;
-        EV_SET(&ev, c->fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
-        kevent(kq, &ev, 1, NULL, 0, NULL);
-        c->write_armed = 0;
-    }
+    poller_disarm_write(poll_fd, c);
     return 1; /* full batch written */
 }
 
@@ -281,11 +368,69 @@ static int conn_parse_responses(Conn *c, WorkerArgs *wa, uint64_t now, int *batc
     return 0;
 }
 
+static void handle_warmup_event(const PollerEvent *ev, int poll_fd, const struct sockaddr_in *addr, WorkerArgs *wa, uint64_t now) {
+    Conn *c = ev_conn(ev);
+    if (!c || c->fd < 0) return;
+    if (ev_is_error(ev)) {
+        conn_start_connect(c, poll_fd, addr);
+        return;
+    }
+    if (ev_is_write(ev)) {
+        if (c->connecting) {
+            int soerr = 0;
+            socklen_t slen = sizeof(soerr);
+            if (getsockopt(c->fd, SOL_SOCKET, SO_ERROR, &soerr, &slen) < 0 || soerr != 0) {
+                conn_start_connect(c, poll_fd, addr);
+                return;
+            }
+            c->connecting = 0;
+        }
+        if (c->write_off < wa->req_len && c->resp_in_batch == 0) {
+            if (conn_try_write(c, poll_fd, wa, now) < 0) {
+                conn_start_connect(c, poll_fd, addr);
+                return;
+            }
+        } else {
+            poller_disarm_write(poll_fd, c);
+        }
+    }
+    if (ev_is_read(ev) && c->fd >= 0) {
+        while (c->rlen < RBUF_CAP) {
+            ssize_t n = read(c->fd, c->rbuf + c->rlen, RBUF_CAP - c->rlen);
+            if (n > 0) {
+                c->rlen += (size_t)n;
+                int batch_done = 0;
+                int pr = conn_parse_responses(c, wa, now, &batch_done);
+                if (pr != 0) {
+                    conn_start_connect(c, poll_fd, addr);
+                    break;
+                }
+                if (batch_done) {
+                    if (conn_try_write(c, poll_fd, wa, now) < 0) {
+                        conn_start_connect(c, poll_fd, addr);
+                        break;
+                    }
+                }
+            } else if (n == 0) {
+                conn_start_connect(c, poll_fd, addr);
+                break;
+            } else if (errno == EINTR) {
+                continue;
+            } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                break;
+            } else {
+                conn_start_connect(c, poll_fd, addr);
+                break;
+            }
+        }
+    }
+}
+
 static void *worker_main(void *arg) {
     WorkerArgs *wa = (WorkerArgs *)arg;
-    int kq = kqueue();
-    if (kq < 0) {
-        perror("kqueue");
+    int poll_fd = poller_create();
+    if (poll_fd < 0) {
+        perror("poller_create");
         return NULL;
     }
 
@@ -295,7 +440,7 @@ static void *worker_main(void *arg) {
     addr.sin_port = htons((uint16_t)wa->port);
     if (inet_pton(AF_INET, wa->host, &addr.sin_addr) != 1) {
         fprintf(stderr, "invalid host %s\n", wa->host);
-        close(kq);
+        close(poll_fd);
         return NULL;
     }
 
@@ -311,23 +456,20 @@ static void *worker_main(void *arg) {
      */
     int warmup_active = (wa->warmup_ns > 0);
     int connected_started = 0;
-    struct kevent events[256];
-    struct timespec ts;
+    PollerEvent events[256];
 
     if (warmup_active) {
-        const int batch_sz = 16; /* gentle per-thread connect wave to stay under somaxconn=128 */
+        const int batch_sz = 16; /* gentle per-thread connect wave */
         while (connected_started < wa->conns) {
             int limit = connected_started + batch_sz;
             if (limit > wa->conns) limit = wa->conns;
             for (int i = connected_started; i < limit; i++) {
-                if (conn_start_connect(&conns[i], kq, &addr) < 0) {
-                    /* Retry once after brief yield during setup */
+                if (conn_start_connect(&conns[i], poll_fd, &addr) < 0) {
                     usleep(2000);
-                    (void)conn_start_connect(&conns[i], kq, &addr);
+                    (void)conn_start_connect(&conns[i], poll_fd, &addr);
                 }
             }
             connected_started = limit;
-            /* Pump kqueue briefly so this wave completes handshake before next wave */
             uint64_t pump_until = now_ns() + 15000000ULL;
             while (now_ns() < pump_until) {
                 int all_connected = 1;
@@ -338,68 +480,10 @@ static void *worker_main(void *arg) {
                     }
                 }
                 if (all_connected) break;
-                ts.tv_sec = 0;
-                ts.tv_nsec = 2000000L;
-                int nev = kevent(kq, NULL, 0, events, 256, &ts);
+                int nev = poller_wait(poll_fd, events, 256, 2000000ULL);
                 uint64_t now = now_ns();
                 for (int i = 0; i < nev; i++) {
-                    Conn *c = (Conn *)events[i].udata;
-                    if (!c || c->fd < 0) continue;
-                    if (events[i].flags & EV_ERROR) {
-                        conn_start_connect(c, kq, &addr);
-                        continue;
-                    }
-                    if (events[i].filter == EVFILT_WRITE) {
-                        if (c->connecting) {
-                            int soerr = 0;
-                            socklen_t slen = sizeof(soerr);
-                            if (getsockopt(c->fd, SOL_SOCKET, SO_ERROR, &soerr, &slen) < 0 || soerr != 0) {
-                                conn_start_connect(c, kq, &addr);
-                                continue;
-                            }
-                            c->connecting = 0;
-                        }
-                        if (c->write_off < wa->req_len && c->resp_in_batch == 0) {
-                            if (conn_try_write(c, kq, wa, now) < 0) {
-                                conn_start_connect(c, kq, &addr);
-                                continue;
-                            }
-                        } else if (c->write_armed) {
-                            struct kevent ev;
-                            EV_SET(&ev, c->fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
-                            kevent(kq, &ev, 1, NULL, 0, NULL);
-                            c->write_armed = 0;
-                        }
-                    } else if (events[i].filter == EVFILT_READ) {
-                        while (c->rlen < RBUF_CAP) {
-                            ssize_t n = read(c->fd, c->rbuf + c->rlen, RBUF_CAP - c->rlen);
-                            if (n > 0) {
-                                c->rlen += (size_t)n;
-                                int batch_done = 0;
-                                int pr = conn_parse_responses(c, wa, now, &batch_done);
-                                if (pr != 0) {
-                                    conn_start_connect(c, kq, &addr);
-                                    break;
-                                }
-                                if (batch_done) {
-                                    if (conn_try_write(c, kq, wa, now) < 0) {
-                                        conn_start_connect(c, kq, &addr);
-                                        break;
-                                    }
-                                }
-                            } else if (n == 0) {
-                                conn_start_connect(c, kq, &addr);
-                                break;
-                            } else if (errno == EINTR) {
-                                continue;
-                            } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                                break;
-                            } else {
-                                conn_start_connect(c, kq, &addr);
-                                break;
-                            }
-                        }
-                    }
+                    handle_warmup_event(&events[i], poll_fd, &addr, wa, now);
                 }
             }
             usleep(1000);
@@ -411,73 +495,15 @@ static void *worker_main(void *arg) {
             uint64_t now = now_ns();
             uint64_t rem_ns = warmup_end_ns - now;
             if (rem_ns > 50000000ULL) rem_ns = 50000000ULL;
-            ts.tv_sec = (time_t)(rem_ns / 1000000000ULL);
-            ts.tv_nsec = (long)(rem_ns % 1000000000ULL);
 
-            int nev = kevent(kq, NULL, 0, events, 256, &ts);
+            int nev = poller_wait(poll_fd, events, 256, rem_ns);
             now = now_ns();
             if (nev < 0) {
                 if (errno == EINTR) continue;
                 break;
             }
             for (int i = 0; i < nev; i++) {
-                Conn *c = (Conn *)events[i].udata;
-                if (!c || c->fd < 0) continue;
-                if (events[i].flags & EV_ERROR) {
-                    conn_start_connect(c, kq, &addr);
-                    continue;
-                }
-                if (events[i].filter == EVFILT_WRITE) {
-                    if (c->connecting) {
-                        int soerr = 0;
-                        socklen_t slen = sizeof(soerr);
-                        if (getsockopt(c->fd, SOL_SOCKET, SO_ERROR, &soerr, &slen) < 0 || soerr != 0) {
-                            conn_start_connect(c, kq, &addr);
-                            continue;
-                        }
-                        c->connecting = 0;
-                    }
-                    if (c->write_off < wa->req_len && c->resp_in_batch == 0) {
-                        if (conn_try_write(c, kq, wa, now) < 0) {
-                            conn_start_connect(c, kq, &addr);
-                            continue;
-                        }
-                    } else if (c->write_armed) {
-                        struct kevent ev;
-                        EV_SET(&ev, c->fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
-                        kevent(kq, &ev, 1, NULL, 0, NULL);
-                        c->write_armed = 0;
-                    }
-                } else if (events[i].filter == EVFILT_READ) {
-                    while (c->rlen < RBUF_CAP) {
-                        ssize_t n = read(c->fd, c->rbuf + c->rlen, RBUF_CAP - c->rlen);
-                        if (n > 0) {
-                            c->rlen += (size_t)n;
-                            int batch_done = 0;
-                            int pr = conn_parse_responses(c, wa, now, &batch_done);
-                            if (pr != 0) {
-                                conn_start_connect(c, kq, &addr);
-                                break;
-                            }
-                            if (batch_done) {
-                                if (conn_try_write(c, kq, wa, now) < 0) {
-                                    conn_start_connect(c, kq, &addr);
-                                    break;
-                                }
-                            }
-                        } else if (n == 0) {
-                            conn_start_connect(c, kq, &addr);
-                            break;
-                        } else if (errno == EINTR) {
-                            continue;
-                        } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                            break;
-                        } else {
-                            conn_start_connect(c, kq, &addr);
-                            break;
-                        }
-                    }
-                }
+                handle_warmup_event(&events[i], poll_fd, &addr, wa, now);
             }
         }
 
@@ -509,7 +535,7 @@ static void *worker_main(void *arg) {
 
     if (!warmup_active) {
         for (int i = 0; i < wa->conns; i++) {
-            if (conn_start_connect(&conns[i], kq, &addr) < 0) {
+            if (conn_start_connect(&conns[i], poll_fd, &addr) < 0) {
                 wa->err_io++;
             }
         }
@@ -520,10 +546,8 @@ static void *worker_main(void *arg) {
         if (now >= end_ns) break;
         uint64_t rem_ns = end_ns - now;
         if (rem_ns > 50000000ULL) rem_ns = 50000000ULL; /* max 50ms poll slice */
-        ts.tv_sec = (time_t)(rem_ns / 1000000000ULL);
-        ts.tv_nsec = (long)(rem_ns % 1000000000ULL);
 
-        int nev = kevent(kq, NULL, 0, events, 256, &ts);
+        int nev = poller_wait(poll_fd, events, 256, rem_ns);
         now = now_ns();
         if (nev < 0) {
             if (errno == EINTR) continue;
@@ -531,42 +555,41 @@ static void *worker_main(void *arg) {
         }
 
         for (int i = 0; i < nev; i++) {
-            Conn *c = (Conn *)events[i].udata;
+            Conn *c = ev_conn(&events[i]);
             if (!c || c->fd < 0) continue;
 
-            if (events[i].flags & EV_ERROR) {
+            if (ev_is_error(&events[i])) {
                 wa->err_io++;
                 wa->reconnects++;
-                conn_start_connect(c, kq, &addr);
+                conn_start_connect(c, poll_fd, &addr);
                 continue;
             }
 
-            if (events[i].filter == EVFILT_WRITE) {
+            if (ev_is_write(&events[i])) {
                 if (c->connecting) {
                     int soerr = 0;
                     socklen_t slen = sizeof(soerr);
                     if (getsockopt(c->fd, SOL_SOCKET, SO_ERROR, &soerr, &slen) < 0 || soerr != 0) {
                         wa->err_io++;
                         wa->reconnects++;
-                        conn_start_connect(c, kq, &addr);
+                        conn_start_connect(c, poll_fd, &addr);
                         continue;
                     }
                     c->connecting = 0;
                 }
                 if (c->write_off < wa->req_len && c->resp_in_batch == 0) {
-                    if (conn_try_write(c, kq, wa, now) < 0) {
+                    if (conn_try_write(c, poll_fd, wa, now) < 0) {
                         wa->err_io++;
                         wa->reconnects++;
-                        conn_start_connect(c, kq, &addr);
+                        conn_start_connect(c, poll_fd, &addr);
                         continue;
                     }
-                } else if (c->write_armed) {
-                    struct kevent ev;
-                    EV_SET(&ev, c->fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
-                    kevent(kq, &ev, 1, NULL, 0, NULL);
-                    c->write_armed = 0;
+                } else {
+                    poller_disarm_write(poll_fd, c);
                 }
-            } else if (events[i].filter == EVFILT_READ) {
+            }
+
+            if (ev_is_read(&events[i]) && c->fd >= 0) {
                 int need_reconnect = 0;
                 int had_error = 0;
                 while (1) {
@@ -589,17 +612,13 @@ static void *worker_main(void *arg) {
                             break;
                         }
                         if (batch_done && now < end_ns) {
-                            if (conn_try_write(c, kq, wa, now) < 0) {
+                            if (conn_try_write(c, poll_fd, wa, now) < 0) {
                                 had_error = 1;
                                 need_reconnect = 1;
                                 break;
                             }
                         }
                     } else if (n == 0) {
-                        /* Clean EOF from server */
-                        if (c->rlen > 0 || (c->resp_in_batch > 0 && !c->close_after)) {
-                            /* Mid-batch close: if server had maxKeepAliveRequests, reconnect */
-                        }
                         need_reconnect = 1;
                         break;
                     } else if (errno == EINTR) {
@@ -615,7 +634,7 @@ static void *worker_main(void *arg) {
                 if (need_reconnect && now < end_ns) {
                     if (had_error) wa->err_io++;
                     wa->reconnects++;
-                    conn_start_connect(c, kq, &addr);
+                    conn_start_connect(c, poll_fd, &addr);
                 }
             }
         }
@@ -625,7 +644,7 @@ static void *worker_main(void *arg) {
         conn_close(&conns[i]);
     }
     free(conns);
-    close(kq);
+    close(poll_fd);
     return NULL;
 }
 

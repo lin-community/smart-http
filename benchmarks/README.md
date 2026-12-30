@@ -7,9 +7,12 @@ Portable, reproducible HTTP/1.1 loopback benchmark suite comparing `smart-http`,
 ## Quick Reproduction
 
 ```bash
-# 1. Concurrency ladder (c = 1, 16, 128, 512, 1024, p=1 Keep-Alive + c=64 p=16 peak)
+# 1. Concurrency ladder on macOS kqueue (c = 1, 16, 128, 512, 1024, p=1 + c=64 p=16 peak)
 #    Go 1.27.5 net/http vs smart-http 0.2.0 (default = [] plaintext & LIN_MEMLIMIT=256MiB)
 ./benchmarks/run_concurrency_bench.sh
+
+# 2. Docker Linux epoll concurrency ladder (Go 1.26.3 vs smart-http 0.2.0 & Lin std.http)
+./benchmarks/run_linux_docker_bench.sh
 
 # 2. Legacy transport/framework matrix (1s warmup + 3x2s per profile)
 ./benchmarks/run_bench.sh
@@ -22,15 +25,17 @@ LIN_BIN=/path/to/lin WARMUP_S=1 DURATION_S=2 ./benchmarks/run_concurrency_bench.
 Notes:
 - All compiled binaries, logs, and raw CSV outputs go into `benchmarks/.bench-out/` (gitignored).
 - All spawned server PIDs and RSS samplers are cleaned up automatically on `EXIT`/`INT`/`TERM`.
-- `bench_http.c` and `c_http_server.c` use `kqueue` (macOS / BSD). `bench_http.c` supports `-w <warmup_s>` paced connection waves (`16` sockets/wave per thread) and resets all counters/histograms after warmup so `c=1024` stays at `0 errors / 0 reconnects`.
+- `bench_http.c` supports both **Linux `epoll`** (`#ifdef __linux__`) and **macOS / BSD `kqueue`** with paced connection waves (`-w <warmup_s>`, `16` sockets/wave per thread) and counter/histogram reset after warmup so `c=1024` stays at `0 errors / 0 reconnects`. `c_http_server.c` uses `kqueue` (macOS / BSD).
 - In `smart-http 0.2.0`, `[features] default = []` omits optional `tls`/`tlcp` crypto crates automatically, so `lin_smart_http/lin.toml` simply points to `path = "../.."` (`6.0 MiB` binary vs Go `7.9 MiB`).
 
 ## Layout
 
 | Path | Description |
 |---|---|
-| `bench_http.c` | Multi-threaded C `kqueue` HTTP/1.1 load generator with paced-connect warmup (`-w`) and microsecond latency histogram (`-p 1..64`) |
-| `run_concurrency_bench.sh` | Reproducible `c = 1 / 16 / 128 / 512 / 1024` (`p=1`) + `c=64 p=16` concurrency ladder runner |
+| `bench_http.c` | Multi-threaded portable C `epoll` (Linux) / `kqueue` (macOS/BSD) HTTP/1.1 load generator with paced-connect warmup (`-w`) and microsecond latency histogram (`-p 1..64`) |
+| `Dockerfile.linux-bench` | Reproducible `golang:1.26.3-bookworm` + `Lin 0.22.0-rc.1` Linux `epoll` benchmark container |
+| `run_linux_docker_bench.sh` | Docker Linux `epoll` concurrency ladder (`c = 1..1024`, `p=1` + `c=64, p=16`) with `/proc/$pid/status` `VmHWM` peak RSS |
+| `run_concurrency_bench.sh` | Reproducible macOS `kqueue` `c = 1 / 16 / 128 / 512 / 1024` (`p=1`) + `c=64 p=16` concurrency ladder runner |
 | `run_bench.sh` | Full transport/stack comparison runner (C / Go / `std.net` / `std.http` / `smart-socket` / `smart-http`) |
 | `c_http_server.c` | Raw C `kqueue` HTTP/1.1 keep-alive baseline server |
 | `go_http/go_std_http.go` | Go standard library `net/http` baseline server |
@@ -39,7 +44,8 @@ Notes:
 | `lin_std_http/` | Lin `std.http` server (`MAX_KA` configurable) |
 | `lin_ss_http/` | Lin `smart-socket` raw HTTP/1.1 batch decoder server (`SharedBytes` zero-copy responses) |
 | `lin_net_http/` | Lin `std.net` raw TCP pipelined HTTP/1.1 server |
-| `results/concurrency_go1275_vs_smarthttp.md` | Verified `smart-http 0.2.0` vs `Go 1.27.5` concurrency-ladder report (`Lin 0.22.0-rc.1`) |
+| `results/concurrency_go1275_vs_smarthttp.md` | Verified macOS `kqueue` `smart-http 0.2.0` vs `Go 1.27.5` concurrency-ladder report (`Lin 0.22.0-rc.1`) |
+| `results/linux_epoll_go1263_vs_lin.md` | Verified Docker Linux `epoll` `Go 1.26.3` vs `smart-http 0.2.0` & `Lin std.http` report + chart (`linux_epoll_go1263_vs_lin.png`) |
 | `results/http-rps-baseline-m6.csv` | Historical raw transport baseline measurements |
 | `results/stage3a-v03-m6.csv` | Historical `smart-http` / `arbor` (`tram`) / `edge` v0.3 measurements |
 

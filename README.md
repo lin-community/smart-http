@@ -99,7 +99,27 @@ Apple M6 (12 cores, 32 GiB, macOS arm64), `Lin 0.22.0-rc.1 --opt speed` vs `Go 1
 - `smart-http 0.2.0` `LIN_MEMLIMIT=256MiB`: **2,408,520.1 RPS** (`p50 395 µs`, `p99 1,090 µs`, peak RSS **9.2 MiB**)
 - `lin std.http` (`MAX_KA=1e9`) reference: `1,268,387.4 RPS` (`p=16`, RSS `19.9 MiB`); `180,854.7 RPS` (`c=64, p=1`, RSS `16.0 MiB`)
 
-### 2. Sans-IO Core Micro-Benchmarks
+### 2. Docker Linux `epoll` Concurrency Ladder vs Go `1.26.3` (`net/http`)
+
+OrbStack ARM64 Linux (`Linux 7.2.12`, 12 vCPU, `15.7 GiB` RAM, `golang:1.26.3-bookworm`, `--ulimit nofile=65536:65536`, `somaxconn=4096`), `Lin 0.22.0-rc.1 --opt speed` vs `Go 1.26.3`, loopback `GET /ping` (`p=1` Keep-Alive, `2s` warmup + `5s` timed, **0 errors / 0 reconnects** across all 24 cells; both Lin and Go use Linux edge-triggered `epoll`, no `io_uring`; Linux ELF binary **`2.4 MiB`** `smart-http` / **`1.9 MiB`** `std.http` vs **`7.5 MiB`** Go `1.26.3`). Full report and chart in [benchmarks/results/linux_epoll_go1263_vs_lin.md](benchmarks/results/linux_epoll_go1263_vs_lin.md) (`./benchmarks/run_linux_docker_bench.sh`).
+
+![Linux epoll HTTP/1.1 Benchmark](benchmarks/results/linux_epoll_go1263_vs_lin.png)
+
+| Concurrency | Go `1.26.3` RPS | `smart-http 0.2.0` Default (`epoll`) RPS | `smart-http 0.2.0` 256MB (`epoll`) RPS | `Lin std.http` (`epoll`) RPS | Lin Best / Go | p99 (Go vs Lin Best) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | **128,113.6** (RSS 15.1 MiB) | 116,133.4 (RSS 4.2 MiB) | 121,739.7 (RSS **4.1 MiB**) | 123,147.2 (RSS 8.8 MiB) | 0.96× | **20 µs** vs 27 µs |
+| 16 | 126,779.8 (RSS 15.9 MiB) | **522,832.0** (RSS **5.5 MiB**) | 424,961.2 (RSS 5.6 MiB) | 429,548.4 (RSS 15.4 MiB) | **4.12×** | 3,324 µs vs **138 µs** |
+| 128 | 130,237.2 (RSS 18.9 MiB) | 584,830.5 (RSS **10.7 MiB**) | **600,482.1** (RSS **10.7 MiB**) | 478,899.2 (RSS 20.5 MiB) | **4.61×** | 8,990 µs vs **782 µs** |
+| 512 | 410,712.3 (RSS 36.0 MiB) | 577,465.3 (RSS 27.9 MiB) | **634,460.8** (RSS **27.8 MiB**) | 317,820.7 (RSS 34.6 MiB) | **1.54×** | 10,040 µs vs **2,493 µs** |
+| 1024 | 492,521.1 (RSS 56.1 MiB) | **621,567.9** (RSS 50.7 MiB) | 581,208.0 (RSS **50.4 MiB**) | 327,303.8 (RSS 60.4 MiB) | **1.26×** | 17,240 µs vs **4,548 µs** |
+
+**Linux `epoll` Pipelined Peak (`t=4, c=64, p=16`, `0` errors / `0` reconnects)**:
+- `smart-http 0.2.0` default (`epoll`): **3,283,235.8 RPS** (`p50 257 µs`, `p99 1,259 µs`, peak `VmHWM` **8.3 MiB**)
+- `smart-http 0.2.0` `LIN_MEMLIMIT=256MiB` (`epoll`): **3,266,644.1 RPS** (`p50 277 µs`, `p99 1,304 µs`, peak `VmHWM` **8.3 MiB**)
+- `Lin std.http` (`MAX_KA=1e9`, `epoll`): **1,446,793.8 RPS** (`p50 484 µs`, `p99 3,631 µs`, peak `VmHWM` `58.9 MiB`)
+- `Go 1.26.3 net/http`: `129,879.0 RPS` (`p50 4,715 µs`, `p99 41,940 µs`, peak `VmHWM` `17.9 MiB`)
+
+### 3. Sans-IO Core Micro-Benchmarks
 
 Measured with `lin bench 0.22.0-rc.1` (`aarch64-macos`, `--samples 3 --time 150ms`):
 
