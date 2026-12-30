@@ -1,0 +1,361 @@
+//! Response construction, CRLF-guarded outbound headers, zero-copy `SendFile`,
+//! upgrade/hijack controls, and per-request user values on `RequestCtx`.
+
+import bytes
+import std.fs
+
+def RequestCtx {
+	/// Sets the HTTP response status code.
+	@Inline
+	pub fun SetStatus(var self, code: I64) {
+		self.statusCode = code
+		self.respHandled = true
+	}
+
+	/// Returns the current response status code.
+	@Inline
+	@NoGC
+	pub fun StatusCode(self) -> I64 {
+		self.statusCode
+	}
+
+	fun FlushFastContentType(var self) {
+		if self.fastContentType.Len() > 0 {
+			if self.respHeaders.Len() == 0 {
+				self.respHeaders.Push(HeaderEntry{ name: "Content-Type"; value: self.fastContentType })
+			}
+			self.fastContentType = ""
+		}
+	}
+
+	/// Sets or replaces a response header (ASCII case-insensitive replacement).
+	///
+	/// Rejects response-splitting / CRLF / NUL / invalid header names or values immediately:
+	/// unsafe headers are never stored and poison outbound encoding so the server fails closed.
+	pub fun SetHeader(var self, name: String, value: String) {
+		self.respHandled = true
+		if !IsSafeOutboundHeader(name, value) {
+			self.invalidRespHeader = .Some("invalid CRLF or control character in outbound response header")
+			return
+		}
+		if IsSensitiveHeaderName(name) {
+			bytes.AppendString(self.sensitiveBuf, name)
+			self.sensitiveBuf.Push(b':')
+			bytes.AppendString(self.sensitiveBuf, value)
+			self.sensitiveBuf.Push(0u8)
+		}
+		self.FlushFastContentType()
+		var i: I64 = 0
+		for i < self.respHeaders.Len() {
+			if bytes.AsciiEqualFold(self.respHeaders[i].name, name) {
+				self.respHeaders.Set(i, HeaderEntry{ name: name; value: value })
+				return
+			}
+			i += 1
+		}
+		self.respHeaders.Push(HeaderEntry{ name: name; value: value })
+	}
+
+	/// Validated variant of `SetHeader` returning `.Err(HttpError.Smuggling)` without poisoning `ctx`.
+	pub fun SetHeaderChecked(var self, name: String, value: String) -> Unit ! HttpError {
+		if !IsSafeOutboundHeader(name, value) {
+			return .Err(HttpError.Smuggling("invalid CRLF or control character in outbound response header"))
+		}
+		self.SetHeader(name, value)
+		.Ok(.())
+	}
+
+	/// Appends a response header without replacing existing headers of the same name.
+	///
+	/// Rejects response-splitting / CRLF / NUL / invalid header names or values immediately:
+	/// unsafe headers are never stored and poison outbound encoding so the server fails closed.
+	pub fun AddHeader(var self, name: String, value: String) {
+		self.respHandled = true
+		if !IsSafeOutboundHeader(name, value) {
+			self.invalidRespHeader = .Some("invalid CRLF or control character in outbound response header")
+			return
+		}
+		if IsSensitiveHeaderName(name) {
+			bytes.AppendString(self.sensitiveBuf, name)
+			self.sensitiveBuf.Push(b':')
+			bytes.AppendString(self.sensitiveBuf, value)
+			self.sensitiveBuf.Push(0u8)
+		}
+		self.FlushFastContentType()
+		self.respHeaders.Push(HeaderEntry{ name: name; value: value })
+	}
+
+	/// Validated variant of `AddHeader` returning `.Err(HttpError.Smuggling)` without poisoning `ctx`.
+	pub fun AddHeaderChecked(var self, name: String, value: String) -> Unit ! HttpError {
+		if !IsSafeOutboundHeader(name, value) {
+			return .Err(HttpError.Smuggling("invalid CRLF or control character in outbound response header"))
+		}
+		self.AddHeader(name, value)
+		.Ok(.())
+	}
+
+	/// Returns `true` if a rejected unsafe outbound response header was attempted on this context.
+	@Inline
+	@NoGC
+	pub fun HasInvalidRespHeader(self) -> Bool {
+		match self.invalidRespHeader {
+			.Some(_) => true
+			.None => false
+		}
+	}
+
+	/// Looks up a response header by name (ASCII case-insensitive).
+	pub fun RespHeader(self, name: String) -> ?String {
+		if self.respHeaders.Len() == 0 && self.fastContentType.Len() > 0 {
+			if name.Len() == 12 && bytes.AsciiEqualFold(name, "content-type") {
+				return .Some(self.fastContentType)
+			}
+			return .None
+		}
+		var i: I64 = 0
+		for i < self.respHeaders.Len() {
+			if bytes.AsciiEqualFold(self.respHeaders[i].name, name) {
+				return .Some(self.respHeaders[i].value)
+			}
+			i += 1
+		}
+		.None
+	}
+
+	/// Returns all queued response headers.
+	pub fun RespHeaders(self) -> Slice[HeaderEntry] {
+		if self.respHeaders.Len() == 0 && self.fastContentType.Len() > 0 {
+			self.respHeaders.Push(HeaderEntry{ name: "Content-Type"; value: self.fastContentType })
+		}
+		self.respHeaders.AsSlice()
+	}
+
+	/// Sets the response `Content-Type` header.
+	pub fun SetContentType(var self, contentType: String) {
+		self.SetHeader("Content-Type", contentType)
+	}
+
+	/// Appends bytes to the response body buffer.
+	pub fun WriteBytes(var self, data: Slice[U8]) {
+		self.respHandled = true
+		if self.fastRespText.Len() > 0 {
+			bytes.AppendString(self.respBodyBuf, self.fastRespText)
+			self.fastRespText = ""
+		}
+		if data.Len() > 0 {
+			bytes.AppendSlice(self.respBodyBuf, data)
+		}
+	}
+
+	/// Appends a UTF-8 string to the response body buffer.
+	pub fun WriteString(var self, text: String) {
+		self.respHandled = true
+		if self.fastRespText.Len() > 0 {
+			bytes.AppendString(self.respBodyBuf, self.fastRespText)
+			self.fastRespText = ""
+		}
+		if text.Len() > 0 {
+			bytes.AppendString(self.respBodyBuf, text)
+		}
+	}
+
+	/// Internal fast-path header setter for compile-time constant safe, non-sensitive headers.
+	fun SetKnownSafeContentType(var self, contentType: String) {
+		let n = self.respHeaders.Len()
+		if n == 0 {
+			self.fastContentType = contentType
+			return
+		}
+		self.fastContentType = ""
+		var i: I64 = 0
+		for i < n {
+			if self.respHeaders[i].name.Len() == 12 &&
+					bytes.AsciiEqualFold(self.respHeaders[i].name, "content-type") {
+				self.respHeaders.Set(i, HeaderEntry{ name: "Content-Type"; value: contentType })
+				return
+			}
+			i += 1
+		}
+		self.respHeaders.Push(HeaderEntry{ name: "Content-Type"; value: contentType })
+	}
+
+	/// Writes a `text/plain; charset=utf-8` response with status `code` (zero allocs on hot path).
+	pub fun Text(var self, code: I64, text: String) {
+		self.sendFile = .None
+		self.statusCode = code
+		self.respHandled = true
+		self.SetKnownSafeContentType("text/plain; charset=utf-8")
+		if self.respBodyBuf.Len() > 0 {
+			self.respBodyBuf.Clear()
+		}
+		self.fastRespText = text
+	}
+
+	/// Writes an `application/json; charset=utf-8` response with status `code` (zero allocs on hot path).
+	pub fun Json(var self, code: I64, jsonText: String) {
+		self.sendFile = .None
+		self.statusCode = code
+		self.respHandled = true
+		self.SetKnownSafeContentType("application/json; charset=utf-8")
+		if self.respBodyBuf.Len() > 0 {
+			self.respBodyBuf.Clear()
+		}
+		self.fastRespText = jsonText
+	}
+
+	/// Writes raw `data` with `contentType` and status `code`.
+	pub fun Bytes(var self, code: I64, contentType: String, data: Slice[U8]) {
+		self.sendFile = .None
+		self.fastRespText = ""
+		self.SetStatus(code)
+		self.SetContentType(contentType)
+		self.respBodyBuf.Clear()
+		self.WriteBytes(data)
+	}
+
+	/// Schedules a zero-copy static file response for the full regular file at `path` (`200 OK`).
+	///
+	/// Plain TCP connections transmit the body via kernel `std.net.TcpStream.SendFile`;
+	/// TLS, TLCP, `CustomTransport`, and `wasm32-wasi` fall back cleanly to bounded chunked `std.fs.File` streaming.
+	pub fun SendFile(var self, path: String, contentType: String) -> Unit ! HttpError {
+		self.SendFileRange(200, path, 0, -1, contentType)
+	}
+
+	/// Schedules a zero-copy file range response (`count < 0` sends from `offset` until EOF) with status `code`.
+	pub fun SendFileRange(
+		var self,
+		code: I64,
+		path: String,
+		offset: I64,
+		count: I64,
+		contentType: String,
+	) -> Unit ! HttpError {
+		if path.Len() == 0 {
+			return .Err(HttpError.BadRequest("sendfile path is empty"))
+		}
+		if offset < 0 {
+			return .Err(HttpError.BadRequest("sendfile offset must be >= 0"))
+		}
+		let meta = match fs.Stat(path) {
+			.Ok(m) => m
+			.Err(e) => match e.kind {
+				.NotFound => return .Err(HttpError.New(.NotFound, 404, "file not found: " + path))
+				_ => return .Err(HttpError.New(.Io, 500, e.message))
+			}
+		}
+		if !meta.isFile {
+			return .Err(HttpError.BadRequest("sendfile target is not a regular file"))
+		}
+		let effectiveCount = if offset >= meta.size {
+			0
+		} else if count < 0 || offset + count > meta.size {
+			meta.size - offset
+		} else {
+			count
+		}
+		self.SetStatus(code)
+		if contentType.Len() > 0 {
+			self.SetContentType(contentType)
+		}
+		self.fastRespText = ""
+		self.respBodyBuf.Clear()
+		self.sendFile = .Some(SendFileSpec{ path: path; offset: offset; count: effectiveCount })
+		self.respHandled = true
+		.Ok(.())
+	}
+
+	/// Returns the pending `SendFileSpec`, if this response streams a file.
+	pub fun PendingSendFile(self) -> ?SendFileSpec {
+		self.sendFile
+	}
+
+	/// Returns a read-only slice view of the queued response body bytes.
+	@Inline
+	@NoGC
+	pub fun RespBody(self) -> Slice[U8] {
+		if self.respBodyBuf.Len() == 0 && self.fastRespText.Len() > 0 {
+			return self.fastRespText.Bytes()
+		}
+		self.respBodyBuf.AsSlice()
+	}
+
+	/// Transfers ownership of the queued response body buffer with zero copying so callers can
+	/// submit `[headers, body]` directly via vectored I/O without concatenating large bodies.
+	pub fun TakeRespBody(var self) -> List[U8] {
+		if self.respBodyBuf.Len() == 0 && self.fastRespText.Len() > 0 {
+			let b = self.fastRespText.Bytes()
+			let out = List[U8].WithCapacity(b.Len())
+			out.AppendSlice(b)
+			self.fastRespText = ""
+			return out
+		}
+		let taken = self.respBodyBuf
+		self.respBodyBuf = List[U8].New()
+		taken
+	}
+
+	/// Overrides whether the connection remains keep-alive after this response.
+	@Inline
+	pub fun SetKeepAlive(var self, keepAlive: Bool) {
+		self.keepAlive = keepAlive
+	}
+
+	/// Marks that this response upgrades the connection via `SwitchableProtocol`.
+	pub fun RequestUpgrade(var self, protocol: String) {
+		self.upgradeRequested = true
+		self.upgradeProtocol = protocol
+		self.respHandled = true
+	}
+
+	/// Returns `true` if a protocol upgrade was requested by the handler.
+	@Inline
+	@NoGC
+	pub fun IsUpgradeRequested(self) -> Bool {
+		self.upgradeRequested
+	}
+
+	/// Returns the requested upgrade protocol token (e.g. `"websocket"`).
+	pub fun UpgradeProtocol(self) -> String {
+		self.upgradeProtocol
+	}
+
+	/// Marks that the handler requested raw `smart-socket` connection hijack.
+	pub fun RequestHijack(var self) {
+		self.hijackRequested = true
+		self.respHandled = true
+	}
+
+	/// Returns `true` if raw connection hijack was requested.
+	@Inline
+	@NoGC
+	pub fun IsHijackRequested(self) -> Bool {
+		self.hijackRequested
+	}
+
+	/// Stores a per-request string value (lazily allocates the backing map).
+	pub fun SetUserValue(var self, key: String, value: String) {
+		match self.userValues {
+			.Some(m) => m.Set(key, value)
+			.None => {
+				let m = Map[String, String].New()
+				m.Set(key, value)
+				self.userValues = .Some(m)
+			}
+		}
+	}
+
+	/// Looks up a per-request user value without allocating if unset.
+	pub fun UserValue(self, key: String) -> ?String {
+		match self.userValues {
+			.Some(m) => m.Get(key)
+			.None => .None
+		}
+	}
+
+	/// Returns the number of bytes explicitly zeroized during the most recent `Reset()`.
+	@Inline
+	@NoGC
+	pub fun LastZeroizedBytes(self) -> I64 {
+		self.lastZeroizedBytes
+	}
+}

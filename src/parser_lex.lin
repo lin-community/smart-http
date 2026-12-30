@@ -1,0 +1,307 @@
+//! RFC 9110/9112 256-byte character LUTs, 128-bit SIMD CRLF/NUL scanning (`FindStrictCrLf`),
+//! OWS trimming, strict `Content-Length` integer parsing, and zero-alloc slice comparison helpers.
+
+import core.bits
+import core.simd
+
+// RFC 9110 §5.6.2 `tchar` 128-bit register bitmask (bits 0..63 and 64..127; bytes >= 128 are never tchar).
+const TCHAR_MASK_LO: U64 = 0x03FF6CFA00000000u64
+const TCHAR_MASK_HI: U64 = 0x57FFFFFFC7FFFFFEu64
+
+/// Returns `true` if `b` is a valid RFC 9110 HTTP token byte (`tchar`).
+@Inline
+@NoGC
+pub fun IsTokenChar(b: U8) -> Bool {
+	if b >= 128u8 {
+		return false
+	}
+	if b < 64u8 {
+		((TCHAR_MASK_LO >> (b as U64)) & 1u64) != 0u64
+	} else {
+		((TCHAR_MASK_HI >> ((b - 64u8) as U64)) & 1u64) != 0u64
+	}
+}
+
+/// Returns `true` if `b` is a valid RFC 9110 field-value byte (VCHAR, obs-text, SP, or HTAB).
+@Inline
+@NoGC
+fun IsValidFieldValueByte(b: U8) -> Bool {
+	(b >= 0x20u8 && b != 0x7Fu8) || b == b'\t'
+}
+
+/// Returns `true` if `b` is an ASCII hex digit (`0-9`, `a-f`, `A-F`).
+@Inline
+@NoGC
+fun IsAsciiHex(b: U8) -> Bool {
+	(b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f') || (b >= b'A' && b <= b'F')
+}
+
+/// Strictly validates the next `\r\n`-terminated line starting at `pos` in `data` using 128-bit SIMD.
+///
+/// Returns `.Ok(.Some(lineEnd))` where `lineEnd` is the index of `\r` (and `data[lineEnd+1] == '\n'`),
+/// `.Ok(.None)` if more bytes are needed, or `.Err(Smuggling)` on any bare `\r`, bare `\n`, or NUL byte!
+fun FindStrictCrLf(data: Slice[U8], pos: I64, maxScanEnd: I64) -> ?I64 ! HttpError {
+	let dataLen = data.Len()
+	let limit = if dataLen < maxScanEnd {
+		dataLen
+	} else {
+		maxScanEnd
+	}
+	let vCr = simd.U8x16.Splat(b'\r')
+	let vLf = simd.U8x16.Splat(b'\n')
+	let vNul = simd.U8x16.Splat(0u8)
+	var found: I64 = -1
+	var errCode: I64 = 0
+	fixed (data) {
+		// SAFETY: `data` is pinned by `fixed`; `0 <= pos <= limit <= data.Len()`,
+		// `limit - i >= 16` guards every 16-byte SIMD load, and `i + 1 < dataLen` guards `*(p + i + 1)`.
+		unsafe {
+			let p = data.AsPtr()
+			var i = pos
+			for limit - i >= 16 {
+				let chunk = simd.U8x16.Load(p + i)
+				let mask = chunk.EqMask(vCr) | chunk.EqMask(vLf) | chunk.EqMask(vNul)
+				if mask != 0u32 {
+					i += bits.TrailingZeros32(mask)
+					break
+				}
+				i += 16
+			}
+			for i < limit {
+				let c = *(p + i)
+				if c == b'\r' {
+					if i + 1 >= dataLen {
+						break
+					}
+					if *(p + i + 1) != b'\n' {
+						errCode = 1
+						break
+					}
+					found = i
+					break
+				}
+				if c == b'\n' {
+					errCode = 2
+					break
+				}
+				if c == 0u8 {
+					errCode = 3
+					break
+				}
+				i += 1
+			}
+		}
+	}
+	if errCode == 1 {
+		return .Err(HttpError.Smuggling("bare CR in HTTP message"))
+	}
+	if errCode == 2 {
+		return .Err(HttpError.Smuggling("bare LF in HTTP message"))
+	}
+	if errCode == 3 {
+		return .Err(HttpError.Smuggling("NUL byte in HTTP message"))
+	}
+	if found >= 0 {
+		return .Ok(.Some(found))
+	}
+	.Ok(.None)
+}
+
+/// Trims optional leading and trailing RFC 9110 OWS (`SP` / `HTAB`) from `data[start..end]`.
+@NoGC
+fun TrimOwsRange(data: Slice[U8], start: I64, end: I64) -> struct(I64, I64) {
+	var s = start
+	var e = end
+	for s < e && (data[s] == b' ' || data[s] == b'\t') {
+		s += 1
+	}
+	for e > s && (data[e - 1] == b' ' || data[e - 1] == b'\t') {
+		e -= 1
+	}
+	.(s, e)
+}
+
+/// Strictly parses a non-negative ASCII decimal `Content-Length` integer (digits `0..9` only).
+fun ParseStrictContentLength(val: Slice[U8]) -> I64 ! HttpError {
+	if val.Len() == 0 {
+		return .Err(HttpError.Smuggling("empty Content-Length header"))
+	}
+	var acc: I64 = 0
+	var i: I64 = 0
+	for i < val.Len() {
+		let b = val[i]
+		if b < b'0' || b > b'9' {
+			return .Err(HttpError.Smuggling("invalid character in Content-Length"))
+		}
+		let digit = (b - b'0') as I64
+		if acc > (9_223_372_036_854_775_807 - digit) / 10 {
+			return .Err(HttpError.Smuggling("Content-Length integer overflow"))
+		}
+		acc = acc * 10 + digit
+		i += 1
+	}
+	.Ok(acc)
+}
+
+@NoGC
+fun SliceEqExact(a: Slice[U8], b: Slice[U8]) -> Bool {
+	let n = a.Len()
+	if n != b.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < n {
+		if a[i] != b[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+/// Returns a static string literal for common exact-case HTTP header names (0 heap allocs),
+/// falling back to `String.FromBytes(raw)` while preserving exact original casing.
+fun InternCommonHeaderName(raw: Slice[U8]) -> String {
+	let n = raw.Len()
+	if n == 4 {
+		if SliceEqExact(raw, b"Host") {
+			return "Host"
+		}
+		if SliceEqExact(raw, b"host") {
+			return "host"
+		}
+	} else if n == 6 {
+		if SliceEqExact(raw, b"Accept") {
+			return "Accept"
+		}
+		if SliceEqExact(raw, b"Cookie") {
+			return "Cookie"
+		}
+		if SliceEqExact(raw, b"accept") {
+			return "accept"
+		}
+		if SliceEqExact(raw, b"cookie") {
+			return "cookie"
+		}
+	} else if n == 7 {
+		if SliceEqExact(raw, b"Upgrade") {
+			return "Upgrade"
+		}
+	} else if n == 10 {
+		if SliceEqExact(raw, b"Connection") {
+			return "Connection"
+		}
+		if SliceEqExact(raw, b"User-Agent") {
+			return "User-Agent"
+		}
+		if SliceEqExact(raw, b"connection") {
+			return "connection"
+		}
+		if SliceEqExact(raw, b"user-agent") {
+			return "user-agent"
+		}
+	} else if n == 12 {
+		if SliceEqExact(raw, b"Content-Type") {
+			return "Content-Type"
+		}
+		if SliceEqExact(raw, b"content-type") {
+			return "content-type"
+		}
+	} else if n == 13 {
+		if SliceEqExact(raw, b"Authorization") {
+			return "Authorization"
+		}
+	} else if n == 14 {
+		if SliceEqExact(raw, b"Content-Length") {
+			return "Content-Length"
+		}
+		if SliceEqExact(raw, b"content-length") {
+			return "content-length"
+		}
+	} else if n == 15 {
+		if SliceEqExact(raw, b"Accept-Encoding") {
+			return "Accept-Encoding"
+		}
+	} else if n == 17 {
+		if SliceEqExact(raw, b"Transfer-Encoding") {
+			return "Transfer-Encoding"
+		}
+	}
+	String.FromBytes(raw)
+}
+
+@NoGC
+fun FindByteInSlice(data: Slice[U8], target: U8) -> I64 {
+	let n = data.Len()
+	var i: I64 = 0
+	for i < n {
+		if data[i] == target {
+			return i
+		}
+		i += 1
+	}
+	-1
+}
+
+@NoGC
+fun SlicePrefixFold(data: Slice[U8], prefixLower: Slice[U8]) -> Bool {
+	if data.Len() < prefixLower.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < prefixLower.Len() {
+		var c = data[i]
+		if c >= b'A' && c <= b'Z' {
+			c = c + 32u8
+		}
+		if c != prefixLower[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+@NoGC
+fun SliceEqFoldLower(data: Slice[U8], lower: Slice[U8]) -> Bool {
+	let n = lower.Len()
+	if data.Len() != n {
+		return false
+	}
+	var i: I64 = 0
+	for i < n {
+		var c = data[i]
+		if c >= b'A' && c <= b'Z' {
+			c = c + 32u8
+		}
+		if c != lower[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+@NoGC
+fun SliceEqFoldBytes(a: Slice[U8], b: Slice[U8]) -> Bool {
+	let n = a.Len()
+	if n != b.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < n {
+		var ca = a[i]
+		var cb = b[i]
+		if ca >= b'A' && ca <= b'Z' {
+			ca = ca + 32u8
+		}
+		if cb >= b'A' && cb <= b'Z' {
+			cb = cb + 32u8
+		}
+		if ca != cb {
+			return false
+		}
+		i += 1
+	}
+	true
+}

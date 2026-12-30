@@ -1,0 +1,279 @@
+//! RFC 9110 / RFC 3986 `Host` Header Validation and Zero-Alloc RFC 9112 Request-Target Span Parser.
+
+/// Validates RFC 9110/3986 `Host` header syntax (`host` or `host:port`, rejecting `@`, `/`, whitespace, bad port).
+pub fun ValidateHostHeader(host: Slice[U8]) -> Unit ! HttpError {
+	let n = host.Len()
+	if n == 0 {
+		return .Err(HttpError.BadRequest("empty Host header"))
+	}
+	if host[0] == b'[' {
+		// IPv6 literal: [hex:...] optionally followed by :port
+		var closeIdx: I64 = -1
+		var i: I64 = 1
+		for i < n {
+			let c = host[i]
+			if c == b']' {
+				closeIdx = i
+				break
+			}
+			if !IsAsciiHex(c) && c != b':' && c != b'.' {
+				return .Err(HttpError.BadRequest("invalid IPv6 literal in Host header"))
+			}
+			i += 1
+		}
+		if closeIdx <= 1 {
+			return .Err(HttpError.BadRequest("malformed IPv6 Host header"))
+		}
+		let after = closeIdx + 1
+		if after == n {
+			return .Ok(.())
+		}
+		if host[after] != b':' {
+			return .Err(HttpError.BadRequest("invalid suffix after IPv6 Host"))
+		}
+		return ValidatePortDigits(host[after + 1..n])
+	}
+
+	var colonIdx: I64 = -1
+	var badCode: I64 = 0
+	fixed (host) {
+		// SAFETY: `host` is pinned by `fixed`; `0 <= i < n == host.Len()`.
+		unsafe {
+			let p = host.AsPtr()
+			var i: I64 = 0
+			for i < n {
+				let c = *(p + i)
+				if c == b':' {
+					if colonIdx >= 0 {
+						badCode = 1
+						break
+					}
+					colonIdx = i
+					i += 1
+					continue
+				}
+				let ok = (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') ||
+					(c >= b'0' && c <= b'9') || c == b'-' || c == b'.' || c == b'_' || c == b'~'
+				if !ok {
+					badCode = 2
+					break
+				}
+				i += 1
+			}
+		}
+	}
+	if badCode == 1 {
+		return .Err(HttpError.BadRequest("multiple colons in Host header"))
+	}
+	if badCode == 2 {
+		return .Err(HttpError.BadRequest("invalid character in Host header"))
+	}
+	if colonIdx == 0 {
+		return .Err(HttpError.BadRequest("empty host before port in Host header"))
+	}
+	if colonIdx > 0 {
+		return ValidatePortDigits(host[colonIdx + 1..n])
+	}
+	.Ok(.())
+}
+
+fun ValidatePortDigits(port: Slice[U8]) -> Unit ! HttpError {
+	let n = port.Len()
+	if n == 0 || n > 5 {
+		return .Err(HttpError.BadRequest("invalid port in Host header"))
+	}
+	var v: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		let c = port[i]
+		if c < b'0' || c > b'9' {
+			return .Err(HttpError.BadRequest("non-digit port in Host header"))
+		}
+		v = v * 10 + (c - b'0') as I64
+		i += 1
+	}
+	if v <= 0 || v > 65_535 {
+		return .Err(HttpError.BadRequest("port out of range in Host header"))
+	}
+	.Ok(.())
+}
+
+struct TargetSpans {
+	pathOff: I32
+	pathLen: I32
+	pathFallback: String
+	queryOff: I32
+	queryLen: I32
+	absHostOff: I32
+	absHostLen: I32
+}
+
+/// Validates RFC 9112 request-target bytes at `data[targetOff..targetOff+n]` with ZERO heap allocations!
+fun ParseAndValidateTargetSpans(method: HttpMethod, target: Slice[U8], targetOff: I64) -> TargetSpans ! HttpError {
+	let n = target.Len()
+	if n == 0 {
+		return .Err(HttpError.BadRequest("empty request-target"))
+	}
+	// Single-pass scan: reject control chars, whitespace, `#` fragment, malformed `%XX` escapes,
+	// and locate the first `?` delimiter simultaneously.
+	var firstQ: I64 = -1
+	var badCode: I64 = 0
+	fixed (target) {
+		// SAFETY: `target` is pinned by `fixed`; `i < n == target.Len()` and `i + 2 < n` guards percent reads.
+		unsafe {
+			let p = target.AsPtr()
+			var i: I64 = 0
+			for i < n {
+				let c = *(p + i)
+				if c <= 0x20u8 || c >= 0x7Fu8 || c == b'#' {
+					badCode = 1
+					break
+				}
+				if c == b'?' && firstQ < 0 {
+					firstQ = i
+				} else if c == b'%' {
+					if i + 2 >= n || !IsAsciiHex(*(p + i + 1)) || !IsAsciiHex(*(p + i + 2)) {
+						badCode = 2
+						break
+					}
+					i += 3
+					continue
+				}
+				i += 1
+			}
+		}
+	}
+	if badCode == 1 {
+		return .Err(HttpError.BadRequest("invalid byte in request-target"))
+	}
+	if badCode == 2 {
+		return .Err(HttpError.BadRequest("malformed percent-encoding in request-target"))
+	}
+
+	// Origin-form: `/...` (common fast path — 0 heap allocations!)
+	if target[0] == b'/' {
+		if firstQ >= 0 {
+			return .Ok(TargetSpans{
+				pathOff: targetOff as I32
+				pathLen: firstQ as I32
+				pathFallback: ""
+				queryOff: (targetOff + firstQ + 1) as I32
+				queryLen: (n - firstQ - 1) as I32
+				absHostOff: 0i32
+				absHostLen: 0i32
+			})
+		}
+		return .Ok(TargetSpans{
+			pathOff: targetOff as I32
+			pathLen: n as I32
+			pathFallback: ""
+			queryOff: 0i32
+			queryLen: 0i32
+			absHostOff: 0i32
+			absHostLen: 0i32
+		})
+	}
+
+	// Asterisk-form: `*` (only valid for OPTIONS per RFC 9112 §3.2.4)
+	if n == 1 && target[0] == b'*' {
+		match method {
+			.Options => return .Ok(TargetSpans{
+				pathOff: targetOff as I32
+				pathLen: 1i32
+				pathFallback: ""
+				queryOff: 0i32
+				queryLen: 0i32
+				absHostOff: 0i32
+				absHostLen: 0i32
+			})
+			_ => return .Err(HttpError.BadRequest("asterisk-form target only valid for OPTIONS"))
+		}
+	}
+
+	// Authority-form (only valid for CONNECT per RFC 9112 §3.2.3)
+	match method {
+		.Connect => {
+			try ValidateHostHeader(target)
+			return .Ok(TargetSpans{
+				pathOff: targetOff as I32
+				pathLen: n as I32
+				pathFallback: ""
+				queryOff: 0i32
+				queryLen: 0i32
+				absHostOff: targetOff as I32
+				absHostLen: n as I32
+			})
+		}
+		_ => {}
+	}
+
+	// Absolute-form: `http://host[:port][/path[?query]]` or `https://...`
+	var schemeEnd: I64 = -1
+	if n >= 7 && SlicePrefixFold(target, b"http://") {
+		schemeEnd = 7
+	} else if n >= 8 && SlicePrefixFold(target, b"https://") {
+		schemeEnd = 8
+	}
+	if schemeEnd < 0 {
+		return .Err(HttpError.BadRequest("invalid request-target form"))
+	}
+	let rest = target[schemeEnd..n]
+	let slashIdx = FindByteInSlice(rest, b'/')
+	let qIdx0 = FindByteInSlice(rest, b'?')
+	let hostEnd = if slashIdx >= 0 && (qIdx0 < 0 || slashIdx < qIdx0) {
+		slashIdx
+	} else if qIdx0 >= 0 {
+		qIdx0
+	} else {
+		rest.Len()
+	}
+	let absHost = rest[0..hostEnd]
+	try ValidateHostHeader(absHost)
+	let absHostOff = (targetOff + schemeEnd) as I32
+	let absHostLen = hostEnd as I32
+	if hostEnd == rest.Len() {
+		return .Ok(TargetSpans{
+			pathOff: 0i32
+			pathLen: 0i32
+			pathFallback: "/"
+			queryOff: 0i32
+			queryLen: 0i32
+			absHostOff: absHostOff
+			absHostLen: absHostLen
+		})
+	}
+	let tailOff = targetOff + schemeEnd + hostEnd
+	let tail = rest[hostEnd..rest.Len()]
+	if tail[0] == b'?' {
+		return .Ok(TargetSpans{
+			pathOff: 0i32
+			pathLen: 0i32
+			pathFallback: "/"
+			queryOff: (tailOff + 1) as I32
+			queryLen: (tail.Len() - 1) as I32
+			absHostOff: absHostOff
+			absHostLen: absHostLen
+		})
+	}
+	let qIdx = FindByteInSlice(tail, b'?')
+	if qIdx >= 0 {
+		return .Ok(TargetSpans{
+			pathOff: tailOff as I32
+			pathLen: qIdx as I32
+			pathFallback: ""
+			queryOff: (tailOff + qIdx + 1) as I32
+			queryLen: (tail.Len() - qIdx - 1) as I32
+			absHostOff: absHostOff
+			absHostLen: absHostLen
+		})
+	}
+	.Ok(TargetSpans{
+		pathOff: tailOff as I32
+		pathLen: tail.Len() as I32
+		pathFallback: ""
+		queryOff: 0i32
+		queryLen: 0i32
+		absHostOff: absHostOff
+		absHostLen: absHostLen
+	})
+}

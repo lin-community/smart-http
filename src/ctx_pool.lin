@@ -1,0 +1,258 @@
+//! Gate 3 `RequestCtx` Zero-Leak Reset, Zeroization Audit, and Sans-IO `RequestCtxPool`.
+
+def RequestCtx {
+	/// Clears and overwrites all slots and explicitly zeroizes all sensitive/body/response byte buffers.
+	///
+	/// Guaranteed to leave zero state from any prior request before pool reuse (Gate 3).
+	pub fun Reset(var self) -> I64 {
+		var zeroed: I64 = 0
+		if self.bodyBuf.Len() > 0 {
+			zeroed += ZeroizeBytes(self.bodyBuf)
+		}
+		if self.sensitiveBuf.Len() > 0 {
+			zeroed += ZeroizeBytes(self.sensitiveBuf)
+		}
+		if self.respBodyBuf.Len() > 0 {
+			zeroed += ZeroizeBytes(self.respBodyBuf)
+		}
+		if self.rawHeadHasSensitive {
+			zeroed += ZeroizeBytes(self.rawHead)
+			self.rawHeadHasSensitive = false
+		} else if self.rawHead.Len() > 0 {
+			self.rawHead.Clear()
+		}
+
+		// Release oversized backing arrays so one large request never pins huge RAM in the pool.
+		if self.rawHead.Cap() > MAX_RETAINED_HEAD_CAP {
+			self.rawHead = List[U8].New()
+		}
+		if self.bodyBuf.Cap() > MAX_RETAINED_BUF_CAP {
+			self.bodyBuf = List[U8].New()
+		}
+		if self.sensitiveBuf.Cap() > MAX_RETAINED_BUF_CAP {
+			self.sensitiveBuf = List[U8].New()
+		}
+		if self.respBodyBuf.Cap() > MAX_RETAINED_BUF_CAP {
+			self.respBodyBuf = List[U8].New()
+		}
+
+		if self.rawHeaders.Len() > 0 {
+			self.rawHeaders.Clear()
+		}
+		self.rawTargetOff = 0i32
+		self.rawTargetLen = 0i32
+		self.pathOff = 0i32
+		self.pathLen = 0i32
+		self.queryOff = 0i32
+		self.queryLen = 0i32
+		self.hostOff = 0i32
+		self.hostLen = 0i32
+		self.hasLazyQuery = false
+		self.hasLazyCookies = false
+
+		// Explicitly overwrite every materialized slot before clearing so no stale string reference lingers.
+		let hLen = self.headers.Len()
+		if hLen > 0 {
+			let emptyHdr = HeaderEntry{ name: ""; value: "" }
+			var i: I64 = 0
+			for i < hLen {
+				self.headers.Set(i, emptyHdr)
+				i += 1
+			}
+			self.headers.Clear()
+		}
+
+		let qLen = self.queryParams.Len()
+		if qLen > 0 {
+			let emptyKv = KeyValue{ key: ""; value: "" }
+			var i: I64 = 0
+			for i < qLen {
+				self.queryParams.Set(i, emptyKv)
+				i += 1
+			}
+			self.queryParams.Clear()
+		}
+
+		let pLen = self.pathParams.Len()
+		if pLen > 0 {
+			let emptyKv = KeyValue{ key: ""; value: "" }
+			var i: I64 = 0
+			for i < pLen {
+				self.pathParams.Set(i, emptyKv)
+				i += 1
+			}
+			self.pathParams.Clear()
+		}
+
+		let cLen = self.cookies.Len()
+		if cLen > 0 {
+			let emptyKv = KeyValue{ key: ""; value: "" }
+			var i: I64 = 0
+			for i < cLen {
+				self.cookies.Set(i, emptyKv)
+				i += 1
+			}
+			self.cookies.Clear()
+		}
+
+		let tLen = self.trailers.Len()
+		if tLen > 0 {
+			let emptyHdr = HeaderEntry{ name: ""; value: "" }
+			var i: I64 = 0
+			for i < tLen {
+				self.trailers.Set(i, emptyHdr)
+				i += 1
+			}
+			self.trailers.Clear()
+		}
+
+		let rhLen = self.respHeaders.Len()
+		if rhLen > 0 {
+			let emptyHdr = HeaderEntry{ name: ""; value: "" }
+			var i: I64 = 0
+			for i < rhLen {
+				self.respHeaders.Set(i, emptyHdr)
+				i += 1
+			}
+			self.respHeaders.Clear()
+		}
+
+		match self.userValues {
+			.Some(m) => {
+				m.Clear()
+				self.userValues = .None
+			}
+			.None => {}
+		}
+
+		self.method = .Get
+		self.rawTarget = ""
+		self.path = ""
+		self.rawQuery = ""
+		self.version = .Http11
+		self.host = ""
+		self.contentLength = -1
+		self.isChunked = false
+		self.keepAlive = true
+		self.hasUpgradeHeader = false
+		self.remoteAddr = ""
+		self.isTls = false
+		self.peerSubject = ""
+		self.requestSeq = 0
+		self.bodyTruncated = false
+		self.bodyStreamed = false
+		self.statusCode = 200
+		self.fastContentType = ""
+		self.fastRespText = ""
+		self.invalidRespHeader = .None
+		self.sendFile = .None
+		self.respChunked = false
+		self.respHandled = false
+		self.upgradeRequested = false
+		self.upgradeProtocol = ""
+		self.hijackRequested = false
+		self.poolGeneration += 1
+		self.lastZeroizedBytes = zeroed
+		zeroed
+	}
+
+	/// Audits that every buffer, collection, and sensitive field is completely clean.
+	pub fun AuditZeroized(self) -> Bool {
+		self.headers.Len() == 0 && self.rawHeaders.Len() == 0 && self.rawHead.Len() == 0 &&
+			!self.rawHeadHasSensitive && self.rawTargetLen == 0i32 && self.pathLen == 0i32 &&
+			self.queryLen == 0i32 && self.hostLen == 0i32 && !self.hasLazyQuery &&
+			!self.hasLazyCookies && self.queryParams.Len() == 0 && self.pathParams.Len() == 0 &&
+			self.cookies.Len() == 0 && self.trailers.Len() == 0 && self.bodyBuf.Len() == 0 &&
+			self.sensitiveBuf.Len() == 0 && self.respHeaders.Len() == 0 &&
+			self.fastContentType.Len() == 0 && self.fastRespText.Len() == 0 &&
+			self.respBodyBuf.Len() == 0 && self.rawTarget.Len() == 0 && self.path.Len() == 0 &&
+			self.rawQuery.Len() == 0 && self.host.Len() == 0 && self.remoteAddr.Len() == 0 &&
+			self.peerSubject.Len() == 0 && self.upgradeProtocol.Len() == 0 &&
+			!self.upgradeRequested && !self.hijackRequested && self.statusCode == 200 &&
+			self.contentLength == -1 && !self.isChunked && self.keepAlive &&
+			!self.hasUpgradeHeader && !self.isTls && self.requestSeq == 0 && !self.bodyStreamed &&
+			!self.respHandled && !self.HasInvalidRespHeader() &&
+			(match self.sendFile {
+			.None => true
+			.Some(_) => false
+		}) &&
+			(match self.userValues {
+			.None => true
+			.Some(_) => false
+		})
+	}
+}
+
+/// Snapshot of `RequestCtxPool` allocation, reuse, and zeroization counters.
+pub struct PoolStatsSnapshot {
+	pub acquired: I64
+	pub released: I64
+	pub reused: I64
+	pub totalZeroizedBytes: I64
+	pub pooledLen: I64
+}
+
+/// Sans-IO reusable pool of `RequestCtx` instances enforcing full reset and zeroization on every release.
+pub struct RequestCtxPool {
+	maxCap: I64
+	nextId: I64
+	items: List[RequestCtx]
+	acquired: I64
+	released: I64
+	reused: I64
+	totalZeroizedBytes: I64
+}
+
+def RequestCtxPool {
+	/// Creates a bounded `RequestCtxPool` retaining up to `maxCap` idle contexts.
+	pub fun New(maxCap: I64) -> RequestCtxPool {
+		let cap = if maxCap > 0 { maxCap } else { 64 }
+		RequestCtxPool{
+			maxCap: cap
+			nextId: 1
+			items: List[RequestCtx].WithCapacity(if cap < 32 { cap } else { 32 })
+			acquired: 0
+			released: 0
+			reused: 0
+			totalZeroizedBytes: 0
+		}
+	}
+
+	/// Acquires a clean, zeroized `RequestCtx` from the pool (or creates a new one if empty).
+	pub fun Acquire(var self) -> RequestCtx {
+		self.acquired += 1
+		let n = self.items.Len()
+		if n > 0 {
+			self.reused += 1
+			match self.items.Pop() {
+				.Some(ctx) => return ctx
+				.None => {}
+			}
+		}
+		let id = self.nextId
+		self.nextId += 1
+		RequestCtx.New(id)
+	}
+
+	/// Explicitly resets and zeroizes `ctx` before returning it to the pool.
+	pub fun Release(var self, var ctx: RequestCtx) {
+		let zeroed = ctx.Reset()
+		self.totalZeroizedBytes += zeroed
+		self.released += 1
+		if self.items.Len() < self.maxCap {
+			self.items.Push(ctx)
+		}
+	}
+
+	/// Returns a snapshot of pool reuse and zeroization statistics.
+	@NoGC
+	pub fun Stats(self) -> PoolStatsSnapshot {
+		PoolStatsSnapshot{
+			acquired: self.acquired
+			released: self.released
+			reused: self.reused
+			totalZeroizedBytes: self.totalZeroizedBytes
+			pooledLen: self.items.Len()
+		}
+	}
+}

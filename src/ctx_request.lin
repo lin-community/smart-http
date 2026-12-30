@@ -1,0 +1,307 @@
+//! Request-side header, query, path-param, cookie, trailer, and body accessors on `RequestCtx`.
+
+import bytes
+
+def RequestCtx {
+	/// Appends a parsed request header and mirrors sensitive header bytes into the zeroized shadow buffer.
+	pub fun AddRequestHeader(var self, name: String, value: String) {
+		if self.headers.Len() == 0 && self.rawHeaders.Len() > 0 {
+			self.MaterializeRawHeaders()
+			self.rawHeaders.Clear()
+		}
+		self.headers.Push(HeaderEntry{ name: name; value: value })
+		if IsSensitiveHeaderName(name) {
+			bytes.AppendString(self.sensitiveBuf, name)
+			self.sensitiveBuf.Push(b':')
+			bytes.AppendString(self.sensitiveBuf, value)
+			self.sensitiveBuf.Push(0u8)
+		}
+	}
+
+	/// Appends a parsed query parameter.
+	pub fun AddQueryParam(var self, key: String, value: String) {
+		if self.queryParams.Len() == 0 && self.hasLazyQuery {
+			self.MaterializeLazyQuery()
+			self.hasLazyQuery = false
+		}
+		self.queryParams.Push(KeyValue{ key: key; value: value })
+	}
+
+	/// Appends a matched router path parameter.
+	pub fun AddPathParam(var self, key: String, value: String) {
+		self.pathParams.Push(KeyValue{ key: key; value: value })
+	}
+
+	/// Appends a parsed cookie pair and mirrors its sensitive bytes into the zeroized shadow buffer.
+	pub fun AddCookie(var self, key: String, value: String) {
+		if self.cookies.Len() == 0 && self.hasLazyCookies {
+			self.MaterializeLazyCookies()
+			self.hasLazyCookies = false
+		}
+		self.cookies.Push(KeyValue{ key: key; value: value })
+		bytes.AppendString(self.sensitiveBuf, key)
+		self.sensitiveBuf.Push(b'=')
+		bytes.AppendString(self.sensitiveBuf, value)
+		self.sensitiveBuf.Push(0u8)
+	}
+
+	/// Appends a validated chunked trailer header.
+	pub fun AddTrailer(var self, name: String, value: String) {
+		self.trailers.Push(HeaderEntry{ name: name; value: value })
+	}
+
+	/// Appends request body bytes into the bounded reusable body buffer.
+	pub fun AppendBodyBytes(var self, chunk: Slice[U8]) {
+		if chunk.Len() > 0 {
+			bytes.AppendSlice(self.bodyBuf, chunk)
+		}
+	}
+
+	/// Marks that the request body was consumed in streaming mode.
+	pub fun MarkBodyStreamed(var self) {
+		self.bodyStreamed = true
+	}
+
+	/// Looks up the first request header matching `name` (ASCII case-insensitive).
+	pub fun Header(self, name: String) -> ?String {
+		let hLen = self.headers.Len()
+		if hLen > 0 {
+			var i: I64 = 0
+			for i < hLen {
+				if bytes.AsciiEqualFold(self.headers[i].name, name) {
+					return .Some(self.headers[i].value)
+				}
+				i += 1
+			}
+			return .None
+		}
+		let rLen = self.rawHeaders.Len()
+		if rLen == 0 {
+			return .None
+		}
+		let nb = name.Bytes()
+		let nlen = nb.Len()
+		let raw = self.rawHead.AsSlice()
+		var i: I64 = 0
+		for i < rLen {
+			let sp = self.rawHeaders[i]
+			if sp.nameLen as I64 == nlen {
+				let ns = sp.nameOff as I64
+				if SliceEqFoldBytes(raw[ns..ns + nlen], nb) {
+					let vs = sp.valOff as I64
+					return .Some(String.FromBytes(raw[vs..vs + sp.valLen as I64]))
+				}
+			}
+			i += 1
+		}
+		.None
+	}
+
+	/// Returns all request header values matching `name` (ASCII case-insensitive).
+	pub fun HeaderValues(self, name: String) -> List[String] {
+		let out = List[String].New()
+		let hLen = self.headers.Len()
+		if hLen > 0 {
+			var i: I64 = 0
+			for i < hLen {
+				if bytes.AsciiEqualFold(self.headers[i].name, name) {
+					out.Push(self.headers[i].value)
+				}
+				i += 1
+			}
+			return out
+		}
+		let rLen = self.rawHeaders.Len()
+		if rLen == 0 {
+			return out
+		}
+		let nb = name.Bytes()
+		let nlen = nb.Len()
+		let raw = self.rawHead.AsSlice()
+		var i: I64 = 0
+		for i < rLen {
+			let sp = self.rawHeaders[i]
+			if sp.nameLen as I64 == nlen {
+				let ns = sp.nameOff as I64
+				if SliceEqFoldBytes(raw[ns..ns + nlen], nb) {
+					let vs = sp.valOff as I64
+					out.Push(String.FromBytes(raw[vs..vs + sp.valLen as I64]))
+				}
+			}
+			i += 1
+		}
+		out
+	}
+
+	/// Returns the slice view of all parsed request headers.
+	pub fun Headers(self) -> Slice[HeaderEntry] {
+		if self.headers.Len() == 0 && self.rawHeaders.Len() > 0 {
+			self.MaterializeRawHeaders()
+		}
+		self.headers.AsSlice()
+	}
+
+	/// Looks up the first query parameter matching `key`.
+	pub fun Query(self, key: String) -> ?String {
+		let qLen = self.queryParams.Len()
+		if qLen > 0 {
+			var i: I64 = 0
+			for i < qLen {
+				if self.queryParams[i].key == key {
+					return .Some(self.queryParams[i].value)
+				}
+				i += 1
+			}
+			return .None
+		}
+		if !self.hasLazyQuery || self.queryLen <= 0i32 {
+			return .None
+		}
+		let kb = key.Bytes()
+		let qs = self.queryOff as I64
+		let q = self.rawHead.AsSlice()[qs..qs + self.queryLen as I64]
+		let n = q.Len()
+		var start: I64 = 0
+		var i: I64 = 0
+		for i <= n {
+			if i == n || q[i] == b'&' {
+				if i > start {
+					let seg = q[start..i]
+					let eq = FindByteInSlice(seg, b'=')
+					if eq >= 0 {
+						if SliceEqExact(seg[0..eq], kb) {
+							return .Some(String.FromBytes(seg[eq + 1..seg.Len()]))
+						}
+					} else if SliceEqExact(seg, kb) {
+						return .Some("")
+					}
+				}
+				start = i + 1
+			}
+			i += 1
+		}
+		.None
+	}
+
+	/// Returns all parsed query parameters.
+	pub fun QueryParams(self) -> Slice[KeyValue] {
+		if self.queryParams.Len() == 0 && self.hasLazyQuery {
+			self.MaterializeLazyQuery()
+		}
+		self.queryParams.AsSlice()
+	}
+
+	/// Looks up a matched radix router path parameter (`:param` or `*wildcard`).
+	pub fun Param(self, key: String) -> ?String {
+		var i: I64 = 0
+		for i < self.pathParams.Len() {
+			if self.pathParams[i].key == key {
+				return .Some(self.pathParams[i].value)
+			}
+			i += 1
+		}
+		.None
+	}
+
+	/// Returns all matched path parameters.
+	pub fun Params(self) -> Slice[KeyValue] {
+		self.pathParams.AsSlice()
+	}
+
+	/// Looks up a request cookie by name.
+	pub fun Cookie(self, name: String) -> ?String {
+		let cLen = self.cookies.Len()
+		if cLen > 0 {
+			var i: I64 = 0
+			for i < cLen {
+				if self.cookies[i].key == name {
+					return .Some(self.cookies[i].value)
+				}
+				i += 1
+			}
+			return .None
+		}
+		if !self.hasLazyCookies {
+			return .None
+		}
+		let nb = name.Bytes()
+		let raw = self.rawHead.AsSlice()
+		let rLen = self.rawHeaders.Len()
+		var hi: I64 = 0
+		for hi < rLen {
+			let sp = self.rawHeaders[hi]
+			if sp.nameLen == 6i32 {
+				let ns = sp.nameOff as I64
+				if SliceEqFoldLower(raw[ns..ns + 6], b"cookie") {
+					let vs = sp.valOff as I64
+					let cval = raw[vs..vs + sp.valLen as I64]
+					let cn = cval.Len()
+					var start: I64 = 0
+					var i: I64 = 0
+					for i <= cn {
+						if i == cn || cval[i] == b';' {
+							let .(ts, te) = TrimOwsRange(cval, start, i)
+							if te > ts {
+								let pair = cval[ts..te]
+								let eq = FindByteInSlice(pair, b'=')
+								if eq > 0 {
+									let .(ks, ke) = TrimOwsRange(pair, 0, eq)
+									if ke > ks && SliceEqExact(pair[ks..ke], nb) {
+										let .(pvs, pve) = TrimOwsRange(pair, eq + 1, pair.Len())
+										return .Some(String.FromBytes(pair[pvs..pve]))
+									}
+								}
+							}
+							start = i + 1
+						}
+						i += 1
+					}
+				}
+			}
+			hi += 1
+		}
+		.None
+	}
+
+	/// Returns all parsed request cookies.
+	pub fun Cookies(self) -> Slice[KeyValue] {
+		if self.cookies.Len() == 0 && self.hasLazyCookies {
+			self.MaterializeLazyCookies()
+		}
+		self.cookies.AsSlice()
+	}
+
+	/// Looks up a chunked trailer header (ASCII case-insensitive).
+	pub fun Trailer(self, name: String) -> ?String {
+		var i: I64 = 0
+		for i < self.trailers.Len() {
+			if bytes.AsciiEqualFold(self.trailers[i].name, name) {
+				return .Some(self.trailers[i].value)
+			}
+			i += 1
+		}
+		.None
+	}
+
+	/// Returns all parsed chunked trailer headers.
+	pub fun Trailers(self) -> Slice[HeaderEntry] {
+		self.trailers.AsSlice()
+	}
+
+	/// Returns a read-only slice view of the buffered request body bytes.
+	pub fun Body(self) -> Slice[U8] {
+		self.bodyBuf.AsSlice()
+	}
+
+	/// Returns the buffered request body decoded as raw UTF-8 `String`.
+	pub fun BodyString(self) -> String {
+		String.FromBytes(self.bodyBuf.AsSlice())
+	}
+
+	/// Returns `true` if the body was delivered via streaming chunks rather than buffered.
+	@Inline
+	@NoGC
+	pub fun IsBodyStreamed(self) -> Bool {
+		self.bodyStreamed
+	}
+}

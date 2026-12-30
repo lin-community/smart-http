@@ -1,0 +1,339 @@
+//! Per-Connection HTTP/1.1 Wire Decoder Loop (`DecodeHttpStep`), Inline Dispatch, and Cleanup.
+
+@file:When(BuildTarget.HAS_NET)
+
+import smart_socket
+
+/// Dispatches a completed HTTP/1.1 request inline inside `DecodeHttpStep` (0 global mutexes,
+/// 0 `hijackMu` locks). Returns `.Some(.DispatchReady(...))` ONLY for `Hijack` / `Upgrade`.
+fun DispatchCompletedRequest(
+	rt: ^SharedHttpRuntime,
+	session: smart_socket.Session,
+	st: ^PerConnState,
+	bufferedRemaining: I64,
+) -> ?HttpWireEvent {
+	// 1. Zero-copy SharedBytes fast path for static GET routes when registered.
+	if (*rt).hasStaticShared && !(*st).streamingMode {
+		let isGet = match (*st).ctx.Method() {
+			.Get => true
+			_ => false
+		}
+		if isGet {
+			match (*rt).staticShared.Get((*st).ctx.Path()) {
+				.Some(shared) => {
+					let keepAlive = (*st).ctx.KeepAlive()
+					(*st).requestsHandled += 1
+					ResetConnCtx(rt, st)
+					if ShouldFlushNow(
+							keepAlive,
+							bufferedRemaining,
+							session.OutBufLen() + shared.Len(),
+							(*rt).cfg.flushThreshold,
+						) {
+						_ = session.FlushOutVectored(shared.AsSlice())
+					} else {
+						_ = session.AppendOut(shared.AsSlice())
+					}
+					if !keepAlive {
+						_ = session.FlushOut()
+						FlushLocalStats(rt, st)
+						(*st).phase = .Closed
+						session.Close(false)
+					} else {
+						(*st).phase = .ReadingHead
+					}
+					return .None
+				}
+				.None => {}
+			}
+		}
+	}
+
+	// 2. Dispatch handler (streaming `.End` or buffered `HttpHandlerFn`).
+	if (*st).streamingMode {
+		if !(*st).earlyResponded {
+			match (*rt).streamHandler {
+				.Some(sh) => sh(var (*st).ctx, .End)
+				.None => {}
+			}
+		}
+	} else {
+		let h = (*rt).handler
+		h(var (*st).ctx)
+	}
+
+	// 3. Raw `Hijack()` handoff must execute inside `MessageProcessor.process` (`callbackActive == true`).
+	if (*st).ctx.IsHijackRequested() {
+		(*st).pendingSpecial = .Hijack
+		return .Some(.DispatchReady(bufferedRemaining))
+	}
+
+	// 4. `SwitchableProtocol` upgrade hands off cleanly to `MessageProcessor.process`.
+	if (*st).ctx.IsUpgradeRequested() {
+		(*st).pendingSpecial = .Upgrade
+		return .Some(.DispatchReady(bufferedRemaining))
+	}
+
+	// 5. Standard HTTP/1.1 response (coalesced pipelining / zero-copy direct flush / SendFile / vectored).
+	FinishStandardResponse(rt, session, st, bufferedRemaining)
+	.None
+}
+
+fun FailProtocolAndClose(
+	rt: ^SharedHttpRuntime,
+	session: smart_socket.Session,
+	st: ^PerConnState,
+	err: HttpError,
+	countRelease: Bool,
+) {
+	if countRelease {
+		ResetConnCtx(rt, st)
+	} else if (*st).ctxDirty {
+		let z = (*st).ctx.Reset()
+		(*st).ctxDirty = false
+		(*st).localZeroized += z
+	}
+	FlushLocalStats(rt, st)
+	WriteAndFlushError(session, err.statusCode, err.message, (*rt).cfg.serverHeader)
+	(*st).shouldClose = true
+	(*st).phase = .Closed
+	session.Close(false)
+}
+
+fun DecodeHttpStep(
+	rt: ^SharedHttpRuntime,
+	session: smart_socket.Session,
+	st: ^PerConnState,
+	var rb: smart_socket.ReadBuffer,
+) -> ?HttpWireEvent ! smart_socket.SocketError {
+	let cfg = (*rt).cfg
+	for true {
+		match (*st).phase {
+			.Closed => return .Ok(.None)
+			.Upgraded => return .Ok(.None)
+			.ReadingHead => {
+				let avail = rb.ReadableLen()
+				if avail <= 0 {
+					if session.OutBufLen() > 0 {
+						_ = session.FlushOut()
+					}
+					return .Ok(.None)
+				}
+				if (*st).isTls && (*st).peerSubject.Len() == 0 {
+					let remote = (*st).remoteAddr
+					let foundSubj = (*rt).peerMeta.With { m =>
+						match (*m).Get(remote) {
+							.Some(meta) => {
+								_ = (*m).Delete(remote)
+								meta.peerSubject
+							}
+							.None => ""
+						}
+					}
+					if foundSubj.Len() > 0 {
+						(*st).peerSubject = foundSubj
+					}
+				}
+				(*st).ctxDirty = true
+				(*st).ctx.SetConnMeta((*st).remoteAddr, (*st).isTls, (*st).peerSubject, (*st).requestsHandled + 1)
+				match ParseRequestHead(rb.ReadableSlice(), cfg.limits, var (*st).ctx) {
+					.Ok(.Incomplete) => {
+						let z = (*st).ctx.Reset()
+						(*st).ctxDirty = false
+						(*st).localZeroized += z
+						if session.OutBufLen() > 0 {
+							_ = session.FlushOut()
+						}
+						return .Ok(.None)
+					}
+					.Ok(.Complete(headBytes, framing, keepAlive)) => {
+						rb.Consume(headBytes)
+						(*st).localAcquired += 1
+						if (*st).ctxUsedOnce || (*st).ctxFromIdlePool {
+							(*st).localReused += 1
+						}
+						(*st).earlyResponded = false
+						let nextSeq = (*st).requestsHandled + 1
+						let effKeepAlive = if !keepAlive {
+							false
+						} else if cfg.maxKeepAliveRequests > 0 && nextSeq >= cfg.maxKeepAliveRequests {
+							false
+						} else {
+							true
+						}
+						(*st).ctx.SetKeepAlive(effKeepAlive)
+
+						if !(*st).streamingMode {
+							match framing {
+								.None => {
+									// Fast path for body-less requests (GET/HEAD/DELETE): skip BodyDecoder setup!
+									match DispatchCompletedRequest(rt, session, st, rb.ReadableLen()) {
+										.Some(ev) => return .Ok(.Some(ev))
+										.None => continue
+									}
+								}
+								.ContentLength(cl) => {
+									if cl > cfg.limits.maxBufferedBodyBytes {
+										FailProtocolAndClose(
+											rt,
+											session,
+											st,
+											HttpError.PayloadTooLarge("body exceeds maxBufferedBodyBytes"),
+											true,
+										)
+										return .Ok(.None)
+									}
+								}
+								_ => {}
+							}
+						}
+
+						var decoderLimits = cfg.limits
+						if !(*st).streamingMode && decoderLimits.maxBufferedBodyBytes < decoderLimits.maxBodyBytes {
+							decoderLimits.maxBodyBytes = decoderLimits.maxBufferedBodyBytes
+						}
+						(*st).decoder = BodyDecoder.New(framing, decoderLimits)
+						if (*st).streamingMode {
+							match (*rt).streamHandler {
+								.Some(sh) => {
+									(*st).ctx.MarkBodyStreamed()
+									sh(var (*st).ctx, .Head)
+									if (*st).ctx.respHandled {
+										(*st).earlyResponded = true
+									}
+								}
+								.None => {}
+							}
+						}
+
+						if (*st).decoder.IsDone() {
+							match DispatchCompletedRequest(rt, session, st, rb.ReadableLen()) {
+								.Some(ev) => return .Ok(.Some(ev))
+								.None => continue
+							}
+						}
+						if (*st).earlyResponded {
+							(*st).phase = .DrainingBody
+						} else {
+							(*st).phase = .ReadingBody
+						}
+					}
+					.Err(err) => {
+						FailProtocolAndClose(rt, session, st, err, false)
+						return .Ok(.None)
+					}
+				}
+			}
+			.ReadingBody => {
+				if rb.ReadableLen() <= 0 {
+					return .Ok(.None)
+				}
+				let isStream = (*st).streamingMode
+				let streamOpt = (*rt).streamHandler
+				let maxBuf = cfg.limits.maxBufferedBodyBytes
+				let stepRes = (*st).decoder.Feed(
+					rb.ReadableSlice(),
+					chunk => {
+						if isStream {
+							match streamOpt {
+								.Some(sh) => sh(var (*st).ctx, .Chunk(chunk))
+								.None => {}
+							}
+						} else {
+							if (*st).ctx.Body().Len() + chunk.Len() > maxBuf {
+								return .Err(HttpError.PayloadTooLarge("body exceeds maxBufferedBodyBytes"))
+							}
+							(*st).ctx.AppendBodyBytes(chunk)
+						}
+						.Ok(.())
+					},
+					(*st).ctx.trailers,
+				)
+				match stepRes {
+					.Ok(step) => {
+						if step.consumed > 0 {
+							rb.Consume(step.consumed)
+						}
+						if step.done {
+							match DispatchCompletedRequest(rt, session, st, rb.ReadableLen()) {
+								.Some(ev) => return .Ok(.Some(ev))
+								.None => continue
+							}
+						}
+						if step.consumed == 0 {
+							return .Ok(.None)
+						}
+					}
+					.Err(err) => {
+						FailProtocolAndClose(rt, session, st, err, true)
+						return .Ok(.None)
+					}
+				}
+			}
+			.DrainingBody => {
+				match (*st).decoder.DrainStep(rb.ReadableSlice()) {
+					.Ok(.Drained(consumed)) => {
+						if consumed > 0 {
+							rb.Consume(consumed)
+						}
+						match DispatchCompletedRequest(rt, session, st, rb.ReadableLen()) {
+							.Some(ev) => return .Ok(.Some(ev))
+							.None => continue
+						}
+					}
+					.Ok(.More(consumed)) => {
+						if consumed > 0 {
+							rb.Consume(consumed)
+						}
+						if consumed == 0 || rb.ReadableLen() <= 0 {
+							return .Ok(.None)
+						}
+					}
+					.Ok(.ForceClose) => {
+						(*st).ctx.SetKeepAlive(false)
+						match DispatchCompletedRequest(rt, session, st, 0) {
+							.Some(ev) => return .Ok(.Some(ev))
+							.None => return .Ok(.None)
+						}
+					}
+					.Err(_) => {
+						(*st).ctx.SetKeepAlive(false)
+						match DispatchCompletedRequest(rt, session, st, 0) {
+							.Some(ev) => return .Ok(.Some(ev))
+							.None => return .Ok(.None)
+						}
+					}
+				}
+			}
+		}
+	}
+	.Ok(.None)
+}
+
+fun CleanupConn(rt: ^SharedHttpRuntime, st: ^PerConnState, remoteAddr: String, isTls: Bool) {
+	if (*st).cleanedUp {
+		return
+	}
+	(*st).cleanedUp = true
+	if isTls && remoteAddr.Len() > 0 {
+		(*rt).peerMeta.With { m =>
+			_ = (*m).Delete(remoteAddr)
+		}
+	}
+	if (*st).ctxDirty {
+		let z = (*st).ctx.Reset()
+		(*st).ctxDirty = false
+		(*st).localZeroized += z
+	}
+	(*st).phase = .Closed
+	FlushLocalStats(rt, st)
+	let cap = (*rt).cfg.ctxPoolCap
+	if cap > 0 {
+		let recycled = (*st).ctx
+		(*rt).idleCtxs.With { l =>
+			if (*l).Len() < cap {
+				(*l).Push(recycled)
+			}
+		}
+	}
+}

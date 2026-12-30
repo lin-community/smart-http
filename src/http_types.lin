@@ -1,0 +1,255 @@
+//! Core HTTP/1.x primitive types (`HttpMethod`, `HttpVersion`, `HeaderEntry`, `KeyValue`,
+//! `SendFileSpec`), sensitive-header detection, and volatile buffer zeroization.
+
+import core.mem
+
+/// HTTP request method.
+pub enum HttpMethod {
+	Get
+	Post
+	Put
+	Delete
+	Patch
+	Head
+	Options
+	Connect
+	Trace
+	Custom(String)
+}
+
+def HttpMethod {
+	/// Parses a validated HTTP method token into an `HttpMethod`.
+	pub fun Parse(s: String) -> HttpMethod {
+		match s {
+			"GET" => .Get
+			"POST" => .Post
+			"PUT" => .Put
+			"DELETE" => .Delete
+			"PATCH" => .Patch
+			"HEAD" => .Head
+			"OPTIONS" => .Options
+			"CONNECT" => .Connect
+			"TRACE" => .Trace
+			_ => .Custom(s)
+		}
+	}
+
+	/// Parses an HTTP method directly from raw ASCII bytes without allocating for standard methods.
+	pub fun FromBytes(raw: Slice[U8]) -> HttpMethod {
+		let n = raw.Len()
+		if n == 3 {
+			if raw[0] == b'G' && raw[1] == b'E' && raw[2] == b'T' {
+				return .Get
+			}
+			if raw[0] == b'P' && raw[1] == b'U' && raw[2] == b'T' {
+				return .Put
+			}
+		} else if n == 4 {
+			if raw[0] == b'P' && raw[1] == b'O' && raw[2] == b'S' && raw[3] == b'T' {
+				return .Post
+			}
+			if raw[0] == b'H' && raw[1] == b'E' && raw[2] == b'A' && raw[3] == b'D' {
+				return .Head
+			}
+		} else if n == 5 {
+			if raw[0] == b'P' && raw[1] == b'A' && raw[2] == b'T' && raw[3] == b'C' && raw[4] == b'H' {
+				return .Patch
+			}
+			if raw[0] == b'T' && raw[1] == b'R' && raw[2] == b'A' && raw[3] == b'C' && raw[4] == b'E' {
+				return .Trace
+			}
+		} else if n == 6 {
+			if raw[0] == b'D' && raw[1] == b'E' && raw[2] == b'L' && raw[3] == b'E' &&
+					raw[4] == b'T' && raw[5] == b'E' {
+				return .Delete
+			}
+		} else if n == 7 {
+			if raw[0] == b'O' && raw[1] == b'P' && raw[2] == b'T' && raw[3] == b'I' &&
+					raw[4] == b'O' && raw[5] == b'N' && raw[6] == b'S' {
+				return .Options
+			}
+			if raw[0] == b'C' && raw[1] == b'O' && raw[2] == b'N' && raw[3] == b'N' &&
+					raw[4] == b'E' && raw[5] == b'C' && raw[6] == b'T' {
+				return .Connect
+			}
+		}
+		.Custom(String.FromBytes(raw))
+	}
+
+	/// Returns the canonical uppercase token string.
+	pub fun AsStr(self) -> String {
+		match self {
+			.Get => "GET"
+			.Post => "POST"
+			.Put => "PUT"
+			.Delete => "DELETE"
+			.Patch => "PATCH"
+			.Head => "HEAD"
+			.Options => "OPTIONS"
+			.Connect => "CONNECT"
+			.Trace => "TRACE"
+			.Custom(s) => s
+		}
+	}
+
+	/// Returns a fixed table index (`0..=6`) for the 7 common router methods, or `-1` for others.
+	@Inline
+	@NoGC
+	pub fun FastIndex(self) -> I64 {
+		match self {
+			.Get => 0
+			.Post => 1
+			.Put => 2
+			.Delete => 3
+			.Patch => 4
+			.Head => 5
+			.Options => 6
+			_ => -1
+		}
+	}
+
+	/// Returns `true` when both methods match exactly.
+	pub fun Eq(self, other: HttpMethod) -> Bool {
+		self.AsStr() == other.AsStr()
+	}
+
+	/// Formats this HTTP method.
+	pub fun ToString(self) -> String {
+		self.AsStr()
+	}
+}
+
+/// Supported HTTP/1.x wire protocol versions.
+pub enum HttpVersion {
+	Http10
+	Http11
+}
+
+def HttpVersion {
+	/// Returns `"HTTP/1.0"` or `"HTTP/1.1"`.
+	pub fun AsStr(self) -> String {
+		match self {
+			.Http10 => "HTTP/1.0"
+			.Http11 => "HTTP/1.1"
+		}
+	}
+
+	/// Returns `true` when both HTTP versions match.
+	@Inline
+	@NoGC
+	pub fun Eq(self, other: HttpVersion) -> Bool {
+		match self {
+			.Http10 => match other {
+				.Http10 => true
+				_ => false
+			}
+			.Http11 => match other {
+				.Http11 => true
+				_ => false
+			}
+		}
+	}
+}
+
+/// Single HTTP header name/value pair.
+pub struct HeaderEntry {
+	pub name: String
+	pub value: String
+}
+
+/// Generic key/value entry for query parameters, path parameters, and cookies.
+pub struct KeyValue {
+	pub key: String
+	pub value: String
+}
+
+/// Pending zero-copy static file transfer specification attached to a `RequestCtx`.
+pub struct SendFileSpec {
+	pub path: String
+	pub offset: I64
+	pub count: I64
+}
+
+/// Compact pointer-free byte span into `RequestCtx.rawHead` for zero-alloc header indexing.
+struct HeaderSpan {
+	nameOff: I32
+	nameLen: I32
+	valOff: I32
+	valLen: I32
+}
+
+/// Explicitly overwrites every byte of `buf` with `0u8` and clears its length.
+///
+/// Returns the number of bytes overwritten.
+@Inline
+pub fun ZeroizeBytes(buf: List[U8]) -> I64 {
+	let n = buf.Len()
+	if n == 0 {
+		return 0
+	}
+	fixed (buf) {
+		// SAFETY: `buf` is pinned by `fixed` and `n == buf.Len() > 0`, so `[ptr, ptr + n)` is valid writable memory.
+		unsafe {
+			mem.Zero(buf.AsPtr() as *U8, n)
+		}
+	}
+	buf.Clear()
+	n
+}
+
+/// Constant-time comparison helper for HTTP Bearer tokens, API keys, and CSRF tokens.
+@NoGC
+pub fun ConstantTimeTokenEqual(a: String, b: String) -> Bool {
+	let ab = a.Bytes()
+	let bb = b.Bytes()
+	if ab.Len() != bb.Len() {
+		return false
+	}
+	var diff: U8 = 0u8
+	var i: I64 = 0
+	for i < ab.Len() {
+		diff = diff | (ab[i] ^ bb[i])
+		i += 1
+	}
+	diff == 0u8
+}
+
+/// Zero-alloc `@NoGC` check whether raw header name bytes represent a security-sensitive header.
+@NoGC
+fun IsSensitiveHeaderBytes(raw: Slice[U8]) -> Bool {
+	let n = raw.Len()
+	if n == 6 {
+		let b0 = raw[0]
+		return (b0 == b'c' || b0 == b'C') && SliceEqFoldLower(raw, b"cookie")
+	}
+	if n == 9 {
+		let b0 = raw[0]
+		return (b0 == b'x' || b0 == b'X') && SliceEqFoldLower(raw, b"x-api-key")
+	}
+	if n == 10 {
+		let b0 = raw[0]
+		return (b0 == b's' || b0 == b'S') && SliceEqFoldLower(raw, b"set-cookie")
+	}
+	if n == 12 {
+		let b0 = raw[0]
+		if b0 != b'x' && b0 != b'X' {
+			return false
+		}
+		return SliceEqFoldLower(raw, b"x-auth-token") || SliceEqFoldLower(raw, b"x-csrf-token") ||
+			SliceEqFoldLower(raw, b"x-session-id")
+	}
+	if n == 13 {
+		let b0 = raw[0]
+		return (b0 == b'a' || b0 == b'A') && SliceEqFoldLower(raw, b"authorization")
+	}
+	if n == 19 {
+		let b0 = raw[0]
+		return (b0 == b'p' || b0 == b'P') && SliceEqFoldLower(raw, b"proxy-authorization")
+	}
+	false
+}
+
+/// Returns `true` when `name` is a security-sensitive HTTP header whose bytes should be audited/zeroized.
+pub fun IsSensitiveHeaderName(name: String) -> Bool {
+	IsSensitiveHeaderBytes(name.Bytes())
+}

@@ -21,6 +21,11 @@ fun ParseI64(s: String, fallback: I64) -> I64 {
 	if seen { acc } else { fallback }
 }
 
+fun FailExit(msg: String) {
+	Println("lin_ss_http error: " + msg)
+	os.Exit(1)
+}
+
 fun BuildRespTable() -> List[smart_socket.SharedBytes] {
 	let singleBytes = SINGLE_HTTP_RESP.Bytes()
 	let table = List[smart_socket.SharedBytes].WithCapacity(MAX_BATCH + 1)
@@ -54,7 +59,6 @@ fun HttpBatchProtocol() -> smart_socket.Protocol[I64] {
 			var count: I64 = 0
 			var pos: I64 = 0
 			for pos + 3 < n && count < MAX_BATCH {
-				// Quick method sanity check on each request start
 				let b0 = data[pos]
 				if b0 != b'G' && b0 != b'H' && b0 != b'P' {
 					return .Err(smart_socket.SocketError.New(.Protocol, "invalid http method"))
@@ -111,11 +115,14 @@ fun Main() {
 	var server = smart_socket.QuickServer[I64].New(proto, proc).WithOptions(opts)
 	match server.Listen("127.0.0.1", port as U16) {
 		.Ok(_) => {}
-		.Err(e) => panic e.ToString()
+		.Err(e) => {
+			FailExit(e.ToString())
+			return
+		}
 	}
 	Println("lin_ss_http listening on 127.0.0.1:" + port.ToString())
 	match server.Serve() {
 		.Ok(_) => {}
-		.Err(e) => panic e.ToString()
+		.Err(e) => FailExit(e.ToString())
 	}
 }

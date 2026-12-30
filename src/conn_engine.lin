@@ -1,0 +1,459 @@
+//! Sans-IO `HttpConnEngine` State Machine Execution (`FeedInternal`, `FinishRequest`, `FlushOut`, `FailAndClose`).
+
+def HttpConnEngine {
+	fun FlushOut(var self, onFlush: (Slice[U8]) -> Unit, var flushCount: I64) {
+		if self.outBuf.Len() > 0 {
+			onFlush(self.outBuf.AsSlice())
+			self.outBuf.Clear()
+			flushCount += 1
+		}
+	}
+
+	fun FailAndClose(
+		var self,
+		err: HttpError,
+		var pool: RequestCtxPool,
+		onFlush: (Slice[U8]) -> Unit,
+		var flushCount: I64,
+	) {
+		match self.activeCtx {
+			.Some(ctx) => {
+				var c = ctx
+				pool.Release(var c)
+				self.activeCtx = .None
+			}
+			.None => {}
+		}
+		EncodeErrorResponse(err.statusCode, err.message, self.cfg.serverHeader, self.outBuf)
+		self.FlushOut(onFlush, var flushCount)
+		self.phase = .Closed
+	}
+
+	fun FeedInternal(
+		var self,
+		input: Slice[U8],
+		var pool: RequestCtxPool,
+		handlerOpt: ?HttpHandlerFn,
+		streamHandlerOpt: ?StreamBodyHandlerFn,
+		onFlush: (Slice[U8]) -> Unit,
+		onFlushVectoredOpt: ?((Slice[Slice[U8]]) -> Unit),
+	) -> EngineStepResult {
+		var pos: I64 = 0
+		let n = input.Len()
+		var flushCount: I64 = 0
+		var completed: I64 = 0
+
+		for true {
+			match self.phase {
+				.Closed => break
+				.Upgraded => break
+				.ReadingHead => {
+					if pos >= n {
+						self.FlushOut(onFlush, var flushCount)
+						break
+					}
+					var ctx = pool.Acquire()
+					ctx.SetConnMeta(self.remoteAddr, self.isTls, self.peerSubject, self.requestsHandled + 1)
+					let slice = input[pos..n]
+					match ParseRequestHead(slice, self.cfg.limits, var ctx) {
+						.Ok(.Incomplete) => {
+							pool.Release(var ctx)
+							self.FlushOut(onFlush, var flushCount)
+							break
+						}
+						.Ok(.Complete(headBytes, framing, keepAlive)) => {
+							pos += headBytes
+							self.earlyResponded = false
+
+							let nextReqNum = self.requestsHandled + 1
+							let effectiveKeepAlive = if !keepAlive {
+								false
+							} else if self.cfg.maxKeepAliveRequests > 0 && nextReqNum >= self.cfg.maxKeepAliveRequests {
+								false
+							} else {
+								true
+							}
+							ctx.SetKeepAlive(effectiveKeepAlive)
+
+							if !self.streamingMode {
+								match framing {
+									.None => {
+										// Fast path for body-less requests: skip BodyDecoder setup!
+										self.activeCtx = .Some(ctx)
+										let remInput = n - pos
+										self.FinishRequest(
+											remInput,
+											var pool,
+											handlerOpt,
+											streamHandlerOpt,
+											onFlush,
+											onFlushVectoredOpt,
+											var flushCount,
+											var completed,
+										)
+										continue
+									}
+									.ContentLength(cl) => {
+										if cl > self.cfg.limits.maxBufferedBodyBytes {
+											pool.Release(var ctx)
+											self.FailAndClose(
+												HttpError.PayloadTooLarge("body exceeds maxBufferedBodyBytes"),
+												var pool,
+												onFlush,
+												var flushCount,
+											)
+											break
+										}
+									}
+									_ => {}
+								}
+							}
+
+							var decoderLimits = self.cfg.limits
+							if !self.streamingMode &&
+									decoderLimits.maxBufferedBodyBytes < decoderLimits.maxBodyBytes {
+								decoderLimits.maxBodyBytes = decoderLimits.maxBufferedBodyBytes
+							}
+							self.decoder = BodyDecoder.New(framing, decoderLimits)
+
+							if self.streamingMode {
+								match streamHandlerOpt {
+									.Some(sh) => {
+										ctx.MarkBodyStreamed()
+										sh(var ctx, .Head)
+										if ctx.respHandled {
+											self.earlyResponded = true
+										}
+									}
+									.None => {}
+								}
+							}
+
+							if self.decoder.IsDone() {
+								self.activeCtx = .Some(ctx)
+								let remInput = n - pos
+								self.FinishRequest(
+									remInput,
+									var pool,
+									handlerOpt,
+									streamHandlerOpt,
+									onFlush,
+									onFlushVectoredOpt,
+									var flushCount,
+									var completed,
+								)
+							} else if self.earlyResponded {
+								self.activeCtx = .Some(ctx)
+								self.phase = .DrainingBody
+							} else {
+								self.activeCtx = .Some(ctx)
+								self.phase = .ReadingBody
+							}
+						}
+						.Err(err) => {
+							pool.Release(var ctx)
+							self.FailAndClose(err, var pool, onFlush, var flushCount)
+							break
+						}
+					}
+				}
+				.ReadingBody => {
+					if pos >= n {
+						break
+					}
+					let ctxVal = match self.activeCtx {
+						.Some(c) => c
+						.None => {
+							self.phase = .Closed
+							break
+						}
+					}
+					let ctxBox = box ctxVal
+					let slice = input[pos..n]
+					let maxBuf = self.cfg.limits.maxBufferedBodyBytes
+					let isStream = self.streamingMode
+					let stepRes = self.decoder.Feed(
+						slice,
+						chunk => {
+							if isStream {
+								match streamHandlerOpt {
+									.Some(sh) => {
+										sh(var *ctxBox, .Chunk(chunk))
+									}
+									.None => {}
+								}
+							} else {
+								if (*ctxBox).Body().Len() + chunk.Len() > maxBuf {
+									return .Err(HttpError.PayloadTooLarge("body exceeds maxBufferedBodyBytes"))
+								}
+								(*ctxBox).AppendBodyBytes(chunk)
+							}
+							.Ok(.())
+						},
+						(*ctxBox).trailers,
+					)
+					match stepRes {
+						.Ok(step) => {
+							pos += step.consumed
+							self.activeCtx = .Some(*ctxBox)
+							if step.done {
+								let remInput = n - pos
+								self.FinishRequest(
+									remInput,
+									var pool,
+									handlerOpt,
+									streamHandlerOpt,
+									onFlush,
+									onFlushVectoredOpt,
+									var flushCount,
+									var completed,
+								)
+							} else if step.consumed == 0 {
+								break
+							}
+						}
+						.Err(err) => {
+							self.activeCtx = .Some(*ctxBox)
+							self.FailAndClose(err, var pool, onFlush, var flushCount)
+							break
+						}
+					}
+				}
+				.DrainingBody => {
+					var ctx = match self.activeCtx {
+						.Some(c) => c
+						.None => {
+							self.phase = .Closed
+							break
+						}
+					}
+					let slice = input[pos..n]
+					match self.decoder.DrainStep(slice) {
+						.Ok(.Drained(consumed)) => {
+							pos += consumed
+							self.activeCtx = .Some(ctx)
+							let remInput = n - pos
+							self.FinishRequest(
+								remInput,
+								var pool,
+								handlerOpt,
+								streamHandlerOpt,
+								onFlush,
+								onFlushVectoredOpt,
+								var flushCount,
+								var completed,
+							)
+						}
+						.Ok(.More(consumed)) => {
+							pos += consumed
+							self.activeCtx = .Some(ctx)
+							if consumed == 0 || pos >= n {
+								break
+							}
+						}
+						.Ok(.ForceClose) => {
+							ctx.SetKeepAlive(false)
+							self.activeCtx = .Some(ctx)
+							self.FinishRequest(
+								0,
+								var pool,
+								handlerOpt,
+								streamHandlerOpt,
+								onFlush,
+								onFlushVectoredOpt,
+								var flushCount,
+								var completed,
+							)
+							break
+						}
+						.Err(_) => {
+							ctx.SetKeepAlive(false)
+							self.activeCtx = .Some(ctx)
+							self.FinishRequest(
+								0,
+								var pool,
+								handlerOpt,
+								streamHandlerOpt,
+								onFlush,
+								onFlushVectoredOpt,
+								var flushCount,
+								var completed,
+							)
+							break
+						}
+					}
+				}
+			}
+		}
+
+		EngineStepResult{
+			consumed: pos
+			flushCount: flushCount
+			requestsCompleted: completed
+			shouldClose: self.IsClosed()
+			upgraded: self.IsUpgraded()
+		}
+	}
+
+	fun FinishRequest(
+		var self,
+		bufferedInputRemaining: I64,
+		var pool: RequestCtxPool,
+		handlerOpt: ?HttpHandlerFn,
+		streamHandlerOpt: ?StreamBodyHandlerFn,
+		onFlush: (Slice[U8]) -> Unit,
+		onFlushVectoredOpt: ?((Slice[Slice[U8]]) -> Unit),
+		var flushCount: I64,
+		var completed: I64,
+	) {
+		var ctx = match self.activeCtx {
+			.Some(c) => c
+			.None => {
+				self.phase = .Closed
+				return
+			}
+		}
+		self.activeCtx = .None
+
+		if self.streamingMode {
+			if !self.earlyResponded {
+				match streamHandlerOpt {
+					.Some(sh) => sh(var ctx, .End)
+					.None => {}
+				}
+			}
+		} else {
+			match handlerOpt {
+				.Some(h) => h(var ctx)
+				.None => {}
+			}
+		}
+
+		let upgraded = ctx.IsUpgradeRequested() || ctx.IsHijackRequested()
+		let keepAlive = if upgraded { false } else { ctx.KeepAlive() }
+
+		// SendFile path (cross-platform Sans-IO / WASI fallback using bounded std.fs.File chunks).
+		match ctx.PendingSendFile() {
+			.Some(spec) => {
+				self.FlushOut(onFlush, var flushCount)
+				match SendFileHttpFallback(ctx, spec, self.cfg.serverHeader, chunk => {
+					onFlush(chunk)
+					.Ok(.())
+				}) {
+					.Ok(_) => {
+						flushCount += 1
+					}
+					.Err(err) => {
+						self.outBuf.Clear()
+						EncodeErrorResponse(err.statusCode, err.message, self.cfg.serverHeader, self.outBuf)
+						pool.Release(var ctx)
+						self.FlushOut(onFlush, var flushCount)
+						self.phase = .Closed
+						return
+					}
+				}
+				self.requestsHandled += 1
+				completed += 1
+				pool.Release(var ctx)
+				if !keepAlive {
+					self.phase = .Closed
+				} else {
+					self.phase = .ReadingHead
+				}
+				return
+			}
+			.None => {}
+		}
+
+		// Zero-copy vectored flush when caller supplied `onFlushVectored` and Gate 4 flushes immediately.
+		let bodyLen = ctx.RespBody().Len()
+		let shouldFlush = ShouldFlushNow(
+			keepAlive,
+			bufferedInputRemaining,
+			self.outBuf.Len() + bodyLen,
+			self.cfg.flushThreshold,
+		)
+		match onFlushVectoredOpt {
+			.Some(onVec) => {
+				if !upgraded && shouldFlush && bodyLen > 0 {
+					let headStart = self.outBuf.Len()
+					match EncodeResponseVectored(ctx, self.cfg.serverHeader, self.outBuf) {
+						.Ok(bodySlice) => {
+							if bodySlice.Len() > 0 {
+								let pair: Array[Slice[U8], 2] = [self.outBuf.AsSlice(), bodySlice]
+								onVec(pair.AsSlice())
+							} else {
+								let single: Array[Slice[U8], 1] = [self.outBuf.AsSlice()]
+								onVec(single.AsSlice())
+							}
+							self.outBuf.Clear()
+							flushCount += 1
+							self.requestsHandled += 1
+							completed += 1
+							pool.Release(var ctx)
+							if !keepAlive {
+								self.phase = .Closed
+							} else {
+								self.phase = .ReadingHead
+							}
+							return
+						}
+						.Err(err) => {
+							if headStart == 0 {
+								self.outBuf.Clear()
+							}
+							self.outBuf.Clear()
+							EncodeErrorResponse(err.statusCode, err.message, self.cfg.serverHeader, self.outBuf)
+							pool.Release(var ctx)
+							self.FlushOut(onFlush, var flushCount)
+							self.phase = .Closed
+							return
+						}
+					}
+				}
+			}
+			.None => {}
+		}
+
+		let encRes = if self.serverHeaderSafe {
+			EncodeResponseFast(ctx, self.cfg.serverHeader, self.outBuf)
+		} else {
+			EncodeResponse(ctx, self.cfg.serverHeader, self.outBuf)
+		}
+		match encRes {
+			.Ok(_) => {}
+			.Err(err) => {
+				self.outBuf.Clear()
+				EncodeErrorResponse(err.statusCode, err.message, self.cfg.serverHeader, self.outBuf)
+				pool.Release(var ctx)
+				self.FlushOut(onFlush, var flushCount)
+				self.phase = .Closed
+				return
+			}
+		}
+
+		self.requestsHandled += 1
+		completed += 1
+
+		// Gate 3: Reset and explicitly zeroize ALL sensitive buffers before pool reuse!
+		pool.Release(var ctx)
+
+		if upgraded {
+			self.FlushOut(onFlush, var flushCount)
+			self.phase = .Upgraded
+			return
+		}
+
+		// Gate 4: Zero-delay flush on p=1 / !keepAlive / threshold; coalesce on pipelined batch!
+		if ShouldFlushNow(keepAlive, bufferedInputRemaining, self.outBuf.Len(), self.cfg.flushThreshold) {
+			self.FlushOut(onFlush, var flushCount)
+		}
+
+		if !keepAlive {
+			self.FlushOut(onFlush, var flushCount)
+			self.phase = .Closed
+		} else {
+			self.phase = .ReadingHead
+		}
+	}
+}

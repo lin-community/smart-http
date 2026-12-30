@@ -22,26 +22,37 @@ fun ParsePort(raw: String, fallback: I64) -> I64 {
 	}
 }
 
+fun FailExit(msg: String) {
+	Println("lin_smart_http error: " + msg)
+	os.Exit(1)
+}
+
 fun Main() {
 	let port = match os.LookupEnv("PORT") {
 		.Some(p) => ParsePort(p, 18181)
 		.None => 18181
 	}
 	var router = smart_http.RadixRouter.New()
-	_ = match router.Get("/ping", (var ctx) => ctx.Text(200, "Hello, World!")) {
+	match router.Get("/ping", (var ctx) => ctx.Text(200, "Hello, World!")) {
 		.Ok(_) => {}
-		.Err(e) => panic e.ToString()
+		.Err(e) => {
+			FailExit(e.ToString())
+			return
+		}
 	}
 	let cfg = smart_http.HttpServerConfig.Default()
 	var srv = smart_http.SmartHttpServer.FromRouter(cfg, router)
 	match srv.Listen("127.0.0.1", port as U16) {
 		.Ok(_) => {}
-		.Err(e) => panic e.ToString()
+		.Err(e) => {
+			FailExit(e.ToString())
+			return
+		}
 	}
 	Println("lin_smart_http listening on 127.0.0.1:" + port.ToString() + " maxKeepAliveRequests=" +
 		cfg.maxKeepAliveRequests.ToString())
 	match srv.Serve() {
 		.Ok(_) => {}
-		.Err(e) => panic e.ToString()
+		.Err(e) => FailExit(e.ToString())
 	}
 }

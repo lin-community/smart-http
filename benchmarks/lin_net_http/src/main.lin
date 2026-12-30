@@ -22,6 +22,11 @@ fun ParseI64(s: String, fallback: I64) -> I64 {
 	if seen { acc } else { fallback }
 }
 
+fun FailExit(msg: String) {
+	Println("lin_net_http error: " + msg)
+	os.Exit(1)
+}
+
 fun BuildRespTable() -> List[List[U8]] {
 	let singleBytes = SINGLE_HTTP_RESP.Bytes()
 	let table = List[List[U8]].WithCapacity(MAX_BATCH + 1)
@@ -101,11 +106,14 @@ fun HandleConn(var tcp: net.TcpStream, respTable: List[List[U8]]) {
 				buf.Clear()
 			} else {
 				fixed (buf) {
+					// SAFETY: `buf` is pinned by `fixed`; `0 < pos < n == buf.Len()` and `rem == n - pos > 0`,
+					// so both `[base, base + rem)` and `[base + pos, base + n)` lie within valid allocated capacity.
 					unsafe {
 						let base = buf.AsPtr() as *U8
 						_ = mem.Move(base, base + pos, rem)
 					}
 				}
+				// SAFETY: `0 < rem < n <= buf.Cap()` and the first `rem` bytes were just initialized via `mem.Move`.
 				unsafe buf.SetLen(rem)
 			}
 		} else if n > 65_536 {
@@ -127,13 +135,19 @@ fun Main() {
 	let respTable = BuildRespTable()
 	let addr = match net.SocketAddr.FromHostPort("127.0.0.1", port as U16) {
 		.Some(a) => a
-		.None => panic "invalid addr"
+		.None => {
+			FailExit("invalid addr")
+			return
+		}
 	}
 	var lcfg = net.ListenConfig{}
 	lcfg.backlog = 4096
 	let listener = match net.TcpListener.ListenWith(addr, lcfg) {
 		.Ok(l) => l
-		.Err(e) => panic e.ToString()
+		.Err(e) => {
+			FailExit(e.ToString())
+			return
+		}
 	}
 	Println("lin_net_http listening on 127.0.0.1:" + port.ToString())
 	for true {

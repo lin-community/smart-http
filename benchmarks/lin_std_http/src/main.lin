@@ -19,6 +19,11 @@ fun ParseI64(s: String, fallback: I64) -> I64 {
 	if seen { acc } else { fallback }
 }
 
+fun FailExit(msg: String) {
+	Println("lin_std_http error: " + msg)
+	os.Exit(1)
+}
+
 fun Main() {
 	let port = match os.LookupEnv("PORT") {
 		.Some(p) => ParseI64(p, 18081)
@@ -30,14 +35,20 @@ fun Main() {
 	}
 	let addr = match net.SocketAddr.FromHostPort("127.0.0.1", port as U16) {
 		.Some(a) => a
-		.None => panic "invalid bind addr"
+		.None => {
+			FailExit("invalid bind addr")
+			return
+		}
 	}
 	var cfg = http.ServerConfig{}
 	cfg.maxKeepAliveRequests = maxKa
 	cfg.listenOptions.backlog = 4096
 	let srv = match http.Server.Bind(addr, cfg) {
 		.Ok(s) => s
-		.Err(e) => panic e.ToString()
+		.Err(e) => {
+			FailExit(e.ToString())
+			return
+		}
 	}
 	Println("lin_std_http listening on 127.0.0.1:" + port.ToString() + " maxKeepAliveRequests=" + maxKa.ToString())
 	_ = srv.Serve { req =>
