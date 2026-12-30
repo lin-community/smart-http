@@ -1,0 +1,166 @@
+//! Live loopback high-concurrency burst benchmark & chaos fault-injection stress suite for `smart-http`.
+//! Measures real QPS and P50/P99 latency over 16 concurrent keep-alive workers, then injects abrupt
+//! mid-header/mid-body disconnects and malformed/smuggling frames and verifies full recovery.
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import core.atomic
+import std.net
+import std.sync
+import std.testing
+import std.time
+
+fun SortI64(var xs: List[I64]) {
+	var i: I64 = 1
+	for i < xs.Len() {
+		let key = xs[i]
+		var j = i - 1
+		for j >= 0 && xs[j] > key {
+			xs.Set(j + 1, xs[j])
+			j -= 1
+		}
+		xs.Set(j + 1, key)
+		i += 1
+	}
+}
+
+fun PercentileI64(sorted: List[I64], pct: I64) -> I64 {
+	if sorted.Len() == 0 {
+		return 0
+	}
+	var idx = (sorted.Len() - 1) * pct / 100
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= sorted.Len() {
+		idx = sorted.Len() - 1
+	}
+	sorted[idx]
+}
+
+@Test
+fun TestNetHighConcurrencyBurstQpsAndChaosRecovery(t: ^testing.Test) {
+	var router = RadixRouter.New()
+	_ = t.AssertOk(router.Get("/ping") { var ctx => ctx.Text(200, "pong") })
+	_ = t.AssertOk(router.Post("/echo") { var ctx => ctx.Text(200, "ok:" + ctx.Body().Len().ToString()) })
+	var cfg = HttpServerConfig.Default()
+	cfg.readIdleMs = 1500
+	var srv = SmartHttpServer.FromRouter(cfg, router)
+	_ = t.AssertOk(srv.Listen("127.0.0.1", 0u16))
+	_ = t.AssertOk(srv.Start())
+	let port = srv.BoundPort()
+	let addr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), port)
+
+	// 1. Live loopback keep-alive burst: 16 workers x 64 reqs = 1,024 requests.
+	let workers: I64 = 16
+	let reqsPerWorker: I64 = 64
+	let totalReqs = workers * reqsPerWorker
+	let okCount = box atomic.I64.New(0)
+	let allLatUs = Mutex[List[I64]].New(List[I64].WithCapacity(totalReqs))
+	let wg = sync.WaitGroup.New()
+	let t0 = time.Instant.Now()
+	let pingReq = b"GET /ping HTTP/1.1\r\nHost: bench.local\r\nConnection: keep-alive\r\n\r\n"
+
+	var w: I64 = 0
+	for w < workers {
+		wg.Add(1)
+		_ = spawn {
+			let localLat = List[I64].WithCapacity(reqsPerWorker)
+			if let .Ok(c0) = net.TcpStream.Connect(addr) {
+				var cli = c0
+				cli.SetReadTimeout(time.Duration.FromMillis(3000))
+				var r: I64 = 0
+				for r < reqsPerWorker {
+					let rt0 = time.Instant.Now()
+					if let .Ok(_) = WriteAllTcp(var cli, pingReq) {
+						if let .Ok(resp) = ReadUntilContains(var cli, "pong", 1024) {
+							if resp.Contains("200 OK") && resp.Contains("pong") {
+								localLat.Push(rt0.Elapsed().AsMicros())
+								_ = (*okCount).FetchAdd(1)
+							}
+						}
+					}
+					r += 1
+				}
+				cli.Close()
+			}
+			allLatUs.With { dst => (*dst).AppendSlice(localLat.AsSlice()) }
+			wg.Done()
+		}
+		w += 1
+	}
+	wg.Wait()
+	let wallUs = t0.Elapsed().AsMicros()
+	let wallUsSafe = if wallUs <= 0 { 1 } else { wallUs }
+	let qps = totalReqs * 1_000_000 / wallUsSafe
+	let latsCopy = List[I64].WithCapacity(totalReqs)
+	allLatUs.With { src => latsCopy.AppendSlice((*src).AsSlice()) }
+	var lats = latsCopy
+	SortI64(var lats)
+	let p50 = PercentileI64(lats, 50)
+	let p99 = PercentileI64(lats, 99)
+	t.Equal((*okCount).Load(), totalReqs, "all 1024 concurrent keep-alive requests must succeed")
+	Println("[bench] smart-http loopback burst: 16w x 64r = ${totalReqs} reqs, wall=${wallUs}us, QPS=${qps}, P50=${p50}us, P99=${p99}us")
+
+	// 2. Chaos fault-injection burst: abrupt mid-header, mid-body, garbage, and smuggling disconnects.
+	let chaosPayloads: List[String] = [
+		"GET /ping HTTP/1.1\r\nHost: chaos",
+		"POST /echo HTTP/1.1\r\nHost: chaos\r\nContent-Length: 4096\r\n\r\npartial-12b!",
+		"POST /echo HTTP/1.1\r\nHost: chaos\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+		"\0\xFF\xFE\x01BAD_FRAME\r\n\r\n",
+		"GET /ping HTTP/1.1\nHost: bare-lf\r\n\r\n",
+		"POST /echo HTTP/1.1\r\nHost: chaos\r\nContent-Length: 5\r\nContent-Length: 9\r\n\r\n12345",
+	]
+	let chaosWorkers: I64 = 18
+	let wgChaos = sync.WaitGroup.New()
+	var cw: I64 = 0
+	for cw < chaosWorkers {
+		let idx = cw % chaosPayloads.Len()
+		let payload = chaosPayloads[idx]
+		wgChaos.Add(1)
+		_ = spawn {
+			if let .Ok(c0) = net.TcpStream.Connect(addr) {
+				var cli = c0
+				_ = WriteAllTcp(var cli, payload.Bytes())
+				cli.Close()
+			}
+			wgChaos.Done()
+		}
+		cw += 1
+	}
+	wgChaos.Wait()
+	// Give the server a brief tick to reap closed chaos sockets.
+	time.SleepMillis(30)
+
+	// 3. Recovery verification: 16 fresh concurrent requests must all succeed 200 OK.
+	let recOk = box atomic.I64.New(0)
+	let wgRec = sync.WaitGroup.New()
+	var rw: I64 = 0
+	for rw < workers {
+		wgRec.Add(1)
+		_ = spawn {
+			if let .Ok(c0) = net.TcpStream.Connect(addr) {
+				var cli = c0
+				let req = b"GET /ping HTTP/1.1\r\nHost: recover.local\r\nConnection: close\r\n\r\n"
+				if let .Ok(_) = WriteAllTcp(var cli, req) {
+					if let .Ok(resp) = ReadUntilContains(var cli, "pong", 1024) {
+						if resp.Contains("200 OK") && resp.Contains("pong") {
+							_ = (*recOk).FetchAdd(1)
+						}
+					}
+				}
+				cli.Close()
+			}
+			wgRec.Done()
+		}
+		rw += 1
+	}
+	wgRec.Wait()
+	t.Equal((*recOk).Load(), workers, "all 16 post-chaos recovery requests must return 200 OK")
+
+	srv.Shutdown()
+	let stats = srv.PoolStats()
+	t.Assert(stats.reused >= 16, "expected RequestCtx pool reuse across burst")
+	t.Assert(stats.totalZeroizedBytes > 0, "expected explicit RequestCtx zeroization")
+	Println("[chaos] smart-http chaos=${chaosWorkers} malformed/abrupt, recovery=${(*recOk).Load()}/${workers}, pool_reused=${stats.reused}, zeroized=${stats.totalZeroizedBytes}B")
+}
