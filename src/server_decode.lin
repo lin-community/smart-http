@@ -49,7 +49,11 @@ fun DispatchCompletedRequest(
 		}
 	}
 
-	// 2. Dispatch handler (streaming `.End` or buffered `HttpHandlerFn`).
+	// 2. Dispatch handler (streaming `.End` or buffered `HttpHandlerFn`) under inflight tracking for graceful drain.
+	_ = (*rt).inflight.FetchAdd(1)
+	defer {
+		_ = (*rt).inflight.FetchSub(1)
+	}
 	if (*st).streamingMode {
 		if !(*st).earlyResponded {
 			match (*rt).streamHandler {
@@ -75,10 +79,14 @@ fun DispatchCompletedRequest(
 	}
 
 	// 5. Standard HTTP/1.1 response (coalesced pipelining / zero-copy direct flush / SendFile / vectored).
+	if (*rt).draining.Load() {
+		(*st).ctx.SetKeepAlive(false)
+	}
 	FinishStandardResponse(rt, session, st, bufferedRemaining)
 	.None
 }
 
+@Cold
 fun FailProtocolAndClose(
 	rt: ^SharedHttpRuntime,
 	session: smart_socket.Session,
@@ -154,7 +162,7 @@ fun DecodeHttpStep(
 						}
 						(*st).earlyResponded = false
 						let nextSeq = (*st).requestsHandled + 1
-						let effKeepAlive = if !keepAlive {
+						let effKeepAlive = if !keepAlive || (*rt).draining.Load() {
 							false
 						} else if cfg.maxKeepAliveRequests > 0 && nextSeq >= cfg.maxKeepAliveRequests {
 							false

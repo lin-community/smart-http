@@ -16,6 +16,35 @@ pub enum ParseHeadResult {
 	Complete(I64, BodyFraming, Bool)
 }
 
+@Cold
+fun ScanStatusToError(scanStatus: I64) -> HttpError {
+	if scanStatus == 2 {
+		return HttpError.HeadersTooLarge("single header line exceeds maxHeaderLineBytes")
+	}
+	if scanStatus == 3 {
+		return HttpError.HeadersTooLarge("total request headers exceed maxHeaderBytes")
+	}
+	if scanStatus == 5 {
+		return HttpError.Smuggling("obs-fold header continuation rejected")
+	}
+	if scanStatus == 6 {
+		return HttpError.Smuggling("bare CR in HTTP message")
+	}
+	if scanStatus == 7 {
+		return HttpError.Smuggling("bare LF in HTTP message")
+	}
+	if scanStatus == 8 {
+		return HttpError.Smuggling("NUL byte in HTTP message")
+	}
+	if scanStatus == 9 {
+		return HttpError.Smuggling("invalid character or whitespace in header name")
+	}
+	if scanStatus == 10 {
+		return HttpError.BadRequest("header line missing colon or empty name")
+	}
+	HttpError.Smuggling("invalid control byte in header value")
+}
+
 /// Validates and parses an HTTP/1.x request-line and headers from `data` into `ctx` with ZERO heap
 /// allocations on the hot path (span-backed lazy materialization on `ctx.rawHead`).
 ///
@@ -327,31 +356,7 @@ pub fun ParseRequestHead(data: Slice[U8], limits: HttpLimits, var ctx: RequestCt
 			if scanStatus == 1 {
 				return .Ok(.Incomplete)
 			}
-			if scanStatus == 2 {
-				return .Err(HttpError.HeadersTooLarge("single header line exceeds maxHeaderLineBytes"))
-			}
-			if scanStatus == 3 {
-				return .Err(HttpError.HeadersTooLarge("total request headers exceed maxHeaderBytes"))
-			}
-			if scanStatus == 5 {
-				return .Err(HttpError.Smuggling("obs-fold header continuation rejected"))
-			}
-			if scanStatus == 6 {
-				return .Err(HttpError.Smuggling("bare CR in HTTP message"))
-			}
-			if scanStatus == 7 {
-				return .Err(HttpError.Smuggling("bare LF in HTTP message"))
-			}
-			if scanStatus == 8 {
-				return .Err(HttpError.Smuggling("NUL byte in HTTP message"))
-			}
-			if scanStatus == 9 {
-				return .Err(HttpError.Smuggling("invalid character or whitespace in header name"))
-			}
-			if scanStatus == 10 {
-				return .Err(HttpError.BadRequest("header line missing colon or empty name"))
-			}
-			return .Err(HttpError.Smuggling("invalid control byte in header value"))
+			return .Err(ScanStatusToError(scanStatus))
 		}
 
 		let nextPos = lineEnd + 2

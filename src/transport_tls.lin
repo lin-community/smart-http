@@ -67,11 +67,11 @@ pub fun WrapTlsStreamAsCustomTransport(stream: tls.TlsStream) -> smart_socket.Cu
 			}
 		}
 		writeAll: (data) => {
-			let payload = List[U8].WithCapacity(data.Len())
-			if data.Len() > 0 {
-				payload.AppendSlice(data)
+			if data.Len() == 0 {
+				return .Ok(.())
 			}
-			match (*stBox).WriteAll(payload) {
+			let bufs: Array[Slice[U8], 1] = [data]
+			match (*stBox).WriteVectored(bufs.AsSlice()) {
 				.Ok(_) => .Ok(.())
 				.Err(msg) => .Err(smart_socket.SocketError.New(.Tls, msg))
 			}

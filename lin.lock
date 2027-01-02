@@ -5,54 +5,54 @@ version = 1
 name = "asn1"
 git = "https://github.com/lin-community/asn1.git"
 requested = "version:>=0.1.0"
-rev = "509dfb33d5eeba5c75b6cf10b6e5f6eb0ae073cf"
+rev = "c7720f49e62bbf9697404c53df707faabd4cc762"
 pkg = "lin-community/asn1"
-version = "0.1.4"
+version = "0.1.6"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "bytes"
 git = "https://github.com/lin-community/bytes.git"
 requested = "version:^0.3.6"
-rev = "bf436ccde73006ebed00090c78f492d3356d4c3d"
+rev = "7e4cebec936793ce7bd23e50f97a315efac9f86a"
 pkg = "lin-community/bytes"
-version = "0.3.9"
+version = "0.3.10"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "gm"
 git = "https://github.com/lin-community/gm.git"
-requested = "version:>=0.3.0"
-rev = "0686dce5a5e8ceeec5dd0b54060c1b48e85b0878"
+requested = "version:>=0.3.3"
+rev = "c291ecda7a0795a3fc934446080397a6042301e5"
 pkg = "lin-community/gm"
-version = "0.3.3"
+version = "0.3.6"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "pqc"
 git = "https://github.com/lin-community/pqc.git"
 requested = "version:>=0.2.0"
-rev = "c2375bbe78f07256b14ae06ea665cfae200bdb32"
+rev = "f911911a819c7fe4b0daafbfc1167fc91168328e"
 pkg = "lin-community/pqc"
-version = "0.2.2"
+version = "0.2.6"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "smart_socket"
 git = "https://github.com/lin-community/smart-socket.git"
 requested = "version:>=0.2.6"
-rev = "b07cb5adc70e85a88730c32eeef9bf3fc8f060b3"
+rev = "df525afb119d4926b3bc5d25fd7af09b3a323168"
 pkg = "lin-community/smart-socket"
-version = "0.2.8"
+version = "0.2.9"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "tlcp"
 git = "https://github.com/lin-community/tlcp.git"
 requested = "version:>=0.1.5"
-rev = "a98f64bd183e502f78573aebad0dfc403d307b36"
+rev = "89b15375b56fca13f42e0325054ca531727d1f2c"
 pkg = "lin-community/tlcp"
-version = "0.1.5"
+version = "0.1.8"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["asn1", "gm"]
 
@@ -60,8 +60,8 @@ deps = ["asn1", "gm"]
 name = "tls"
 git = "https://github.com/lin-community/tls.git"
 requested = "version:>=0.5.2"
-rev = "d95d4c82ecd72e8fb2165f38a26d5dcf4c760b31"
+rev = "0c4afad6ffafc5a429ea908b55f1c18a10c14178"
 pkg = "lin-community/tls"
-version = "0.5.2"
+version = "0.5.4"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["pqc"]

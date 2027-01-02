@@ -178,7 +178,8 @@ struct HeaderSpan {
 	valLen: I32
 }
 
-/// Explicitly overwrites every byte of `buf` with `0u8` and clears its length.
+/// Explicitly overwrites every byte of `buf` with `0u8` using volatile stores (preventing
+/// compiler dead-store elimination under `--opt speed`) and clears its length.
 ///
 /// Returns the number of bytes overwritten.
 @Inline
@@ -188,9 +189,23 @@ pub fun ZeroizeBytes(buf: List[U8]) -> I64 {
 		return 0
 	}
 	fixed (buf) {
-		// SAFETY: `buf` is pinned by `fixed` and `n == buf.Len() > 0`, so `[ptr, ptr + n)` is valid writable memory.
+		// SAFETY: `buf` is pinned by `fixed` and `n == buf.Len() > 0`; prologue aligns `p + i` to 8 bytes
+		// before `VolatileWrite[U64]` and tail clears remaining `< 8` bytes, so all writes are aligned and in `[0, n)`.
 		unsafe {
-			mem.Zero(buf.AsPtr() as *U8, n)
+			let p = buf.AsPtr() as *U8
+			var i: I64 = 0
+			for i < n && (((p + i) as U64) & 7u64) != 0u64 {
+				mem.VolatileWrite[U8](p + i, 0u8)
+				i += 1
+			}
+			for i + 8 <= n {
+				mem.VolatileWrite[U64]((p + i) as *U64, 0u64)
+				i += 8
+			}
+			for i < n {
+				mem.VolatileWrite[U8](p + i, 0u8)
+				i += 1
+			}
 		}
 	}
 	buf.Clear()

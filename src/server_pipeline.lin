@@ -57,6 +57,7 @@ fun ResetConnCtx(rt: ^SharedHttpRuntime, st: ^PerConnState) {
 }
 
 /// Encodes an error response directly into `smart-socket`'s fiber-local `outBuf` and flushes it.
+@Cold
 fun WriteAndFlushError(session: smart_socket.Session, statusCode: I64, message: String, serverHeader: String) {
 	_ = session.WriteOutWith { var out =>
 		out.Clear()

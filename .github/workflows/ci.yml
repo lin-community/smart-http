@@ -61,9 +61,18 @@ jobs:
       - name: Run tests
         run: lin test --no-cache -v .
 
+      - name: Run tests (opt speed)
+        run: lin test --no-cache --opt speed -v .
+
       - name: Run tests with race detector
         if: runner.os == 'Linux'
         run: lin test --no-cache --race -v .
+
+      - name: Check & test TLS/TLCP features (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          lin check --features with-tls,with-tlcp --deny-warnings --include-tests .
+          lin test --features with-tls,with-tlcp --no-cache --opt speed -v .
 
       - name: Pure-Lin boundary & SAFETY scan
         if: runner.os == 'Linux'
@@ -185,3 +194,26 @@ jobs:
           lin build --target x86_64-linux --no-libc -o /tmp/smart_http_bench benchmarks/lin_smart_http
           file /tmp/smart_http_bench | grep -q "statically linked"
           rm -f /tmp/smart_http_bench
+
+  canary-023:
+    name: Canary (Lin 0.23 beta, non-blocking)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install latest Lin canary
+        shell: bash
+        run: |
+          LIN_NO_MODIFY_PATH=1 curl -fsSL https://linlang-dev.github.io/lin/install.sh | sh
+          echo "$HOME/.lin/bin" >> "$GITHUB_PATH"
+          echo "LIN_HOME=$HOME/.lin" >> "$GITHUB_ENV"
+
+      - name: Verify Lin canary version
+        run: lin --version
+
+      - name: Canary check & test (opt speed)
+        run: |
+          lin fetch .
+          lin check --deny-warnings --include-tests .
+          lin test --no-cache --opt speed -v .

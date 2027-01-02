@@ -265,6 +265,7 @@ fun EncodeResponseFast(ctx: RequestCtx, serverHeader: String, out: List[U8]) -> 
 }
 
 /// Encodes a deterministic error response with `Connection: close` directly into `out`.
+@Cold
 pub fun EncodeErrorResponse(statusCode: I64, message: String, serverHeader: String, out: List[U8]) {
 	let body = if message.Len() > 0 {
 		message

@@ -11,9 +11,12 @@ def RequestCtx {
 		}
 		self.headers.Push(HeaderEntry{ name: name; value: value })
 		if IsSensitiveHeaderName(name) {
-			bytes.AppendString(self.sensitiveBuf, name)
+			let nb = name.Bytes()
+			let vb = value.Bytes()
+			self.sensitiveBuf.Reserve(self.sensitiveBuf.Len() + nb.Len() + vb.Len() + 2)
+			self.sensitiveBuf.AppendSlice(nb)
 			self.sensitiveBuf.Push(b':')
-			bytes.AppendString(self.sensitiveBuf, value)
+			self.sensitiveBuf.AppendSlice(vb)
 			self.sensitiveBuf.Push(0u8)
 		}
 	}
@@ -39,9 +42,12 @@ def RequestCtx {
 			self.hasLazyCookies = false
 		}
 		self.cookies.Push(KeyValue{ key: key; value: value })
-		bytes.AppendString(self.sensitiveBuf, key)
+		let kb = key.Bytes()
+		let vb = value.Bytes()
+		self.sensitiveBuf.Reserve(self.sensitiveBuf.Len() + kb.Len() + vb.Len() + 2)
+		self.sensitiveBuf.AppendSlice(kb)
 		self.sensitiveBuf.Push(b'=')
-		bytes.AppendString(self.sensitiveBuf, value)
+		self.sensitiveBuf.AppendSlice(vb)
 		self.sensitiveBuf.Push(0u8)
 	}
 

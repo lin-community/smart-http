@@ -132,52 +132,62 @@ def HttpError {
 	}
 
 	/// Creates a `400 Bad Request` error.
+	@Cold
 	pub fun BadRequest(message: String) -> HttpError {
 		HttpError{ kind: .BadRequest; statusCode: 400; message: message }
 	}
 
 	/// Creates a `400 Bad Request` request-smuggling defense error.
+	@Cold
 	pub fun Smuggling(message: String) -> HttpError {
 		HttpError{ kind: .SmugglingRejected; statusCode: 400; message: message }
 	}
 
 	/// Creates a `413 Payload Too Large` error.
+	@Cold
 	pub fun PayloadTooLarge(message: String) -> HttpError {
 		HttpError{ kind: .PayloadTooLarge; statusCode: 413; message: message }
 	}
 
 	/// Creates a `414 URI Too Long` error.
+	@Cold
 	pub fun UriTooLong(message: String) -> HttpError {
 		HttpError{ kind: .UriTooLong; statusCode: 414; message: message }
 	}
 
 	/// Creates a `431 Request Header Fields Too Large` error.
+	@Cold
 	pub fun HeadersTooLarge(message: String) -> HttpError {
 		HttpError{ kind: .HeadersTooLarge; statusCode: 431; message: message }
 	}
 
 	/// Creates a `505 HTTP Version Not Supported` error.
+	@Cold
 	pub fun VersionNotSupported(message: String) -> HttpError {
 		HttpError{ kind: .VersionNotSupported; statusCode: 505; message: message }
 	}
 
 	/// Creates a `501 Not Implemented` error.
+	@Cold
 	pub fun NotImplemented(message: String) -> HttpError {
 		HttpError{ kind: .NotImplemented; statusCode: 501; message: message }
 	}
 
 	/// Creates an `.InvalidConfig` error.
+	@Cold
 	pub fun InvalidConfig(message: String) -> HttpError {
 		HttpError{ kind: .InvalidConfig; statusCode: 500; message: message }
 	}
 
 	/// Formats this error as `<kind> (<status>): <message>`.
+	@Cold
 	pub fun ToString(self) -> String {
 		self.kind.ToString() + " (" + self.statusCode.ToString() + "): " + self.message
 	}
 }
 
 /// Returns the standard RFC 9110 reason phrase for `statusCode`.
+@Cold
 pub fun StatusReason(statusCode: I64) -> String {
 	match statusCode {
 		100 => "Continue"

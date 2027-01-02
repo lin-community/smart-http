@@ -1,0 +1,172 @@
+//! Anti-SSRF / Host-confusion smuggling defense, pooled RequestCtx volatile zeroization isolation,
+//! and graceful Shutdown (`inflight == 0`) drain chaos stress tests.
+
+@file:When(BuildTarget.IS_TEST)
+
+import core.atomic
+import std.net
+import std.sync
+import std.testing
+import std.time
+
+@Test
+fun TestAntiSsrfHostConfusionAndTargetSmugglingMatrix(t: ^testing.Test) {
+	let lim = HttpLimits.Default()
+
+	// 1. SSRF / Host-confusion attacks: absolute-form URI host disagrees with Host header -> 400 SmugglingRejected
+	let ssrfDisagree = b"GET http://169.254.169.254/latest/meta-data/ HTTP/1.1\r\nHost: api.example.com\r\n\r\n"
+	AssertRejectHead(t, ssrfDisagree, lim, 400, "SSRF absolute-URI vs Host mismatch")
+
+	// 2. Host header userinfo / path / port-bypass / IPv6 suffix attacks -> 400 BadRequest
+	let badHosts: List[Slice[U8]] = [
+		b"GET / HTTP/1.1\r\nHost: user@169.254.169.254\r\n\r\n",
+		b"GET / HTTP/1.1\r\nHost: evil.com/admin\r\n\r\n",
+		b"GET / HTTP/1.1\r\nHost: example.com:0\r\n\r\n",
+		b"GET / HTTP/1.1\r\nHost: example.com:65536\r\n\r\n",
+		b"GET / HTTP/1.1\r\nHost: example.com:abc\r\n\r\n",
+		b"GET / HTTP/1.1\r\nHost: [::1]trailing\r\n\r\n",
+		b"GET / HTTP/1.1\r\nHost: a:b:c\r\n\r\n",
+		b"GET / HTTP/1.1\r\nHost: :8080\r\n\r\n",
+		b"GET / HTTP/1.1\r\nHost: \r\n\r\n",
+		b"GET / HTTP/1.1\r\nHost: a.local\r\nHost: b.local\r\n\r\n",
+	]
+	var i: I64 = 0
+	for i < badHosts.Len() {
+		AssertRejectHead(t, badHosts[i], lim, 400, "bad Host/SSRF case " + i.ToString())
+		i += 1
+	}
+
+	// 3. Request-target smuggling / fragment / malformed percent-encoding / asterisk-form abuse
+	let badTargets: List[Slice[U8]] = [
+		b"GET * HTTP/1.1\r\nHost: sec.local\r\n\r\n",
+		b"GET /admin#bypass HTTP/1.1\r\nHost: sec.local\r\n\r\n",
+		b"GET /admin%2 HTTP/1.1\r\nHost: sec.local\r\n\r\n",
+		b"GET /admin%ZZ HTTP/1.1\r\nHost: sec.local\r\n\r\n",
+		b"GET ftp://internal.local/etc/passwd HTTP/1.1\r\nHost: internal.local\r\n\r\n",
+		b"CONNECT user@169.254.169.254:80 HTTP/1.1\r\nHost: 169.254.169.254:80\r\n\r\n",
+	]
+	i = 0
+	for i < badTargets.Len() {
+		AssertRejectHead(t, badTargets[i], lim, 400, "bad target/SSRF case " + i.ToString())
+		i += 1
+	}
+
+	// 4. Valid matching absolute-form URI and OPTIONS * still succeed cleanly
+	var ctxAbs = RequestCtx.New(1)
+	let absReq = b"GET http://api.example.com:8443/v1/ok?x=1 HTTP/1.1\r\nHost: API.EXAMPLE.COM:8443\r\n\r\n"
+	_ = t.AssertOk(ParseRequestHead(absReq, lim, var ctxAbs))
+	t.Equal(ctxAbs.Path(), "/v1/ok")
+	t.Equal(ctxAbs.Query("x") ?? "", "1")
+
+	var ctxOpt = RequestCtx.New(2)
+	_ = t.AssertOk(ParseRequestHead(b"OPTIONS * HTTP/1.1\r\nHost: api.example.com\r\n\r\n", lim, var ctxOpt))
+	t.Equal(ctxOpt.Path(), "*")
+}
+
+@Test
+fun TestPooledRequestCtxVolatileZeroizeIsolationStress(t: ^testing.Test) {
+	var pool = RequestCtxPool.New(2)
+	var round: I64 = 0
+	for round < 64 {
+		var ctx = pool.Acquire()
+		t.Assert(ctx.AuditZeroized(), "acquired RequestCtx must be clean before use")
+		t.Assert(ctx.Header("Authorization").IsNone())
+		t.Assert(ctx.Cookie("sid").IsNone())
+		t.Equal(ctx.Body().Len(), 0)
+
+		let raw = b"POST /vault HTTP/1.1\r\nHost: vault.local\r\nAuthorization: Bearer top-secret-token\r\nCookie: sid=s3cr3t\r\nX-Api-Key: k-999\r\nContent-Length: 14\r\n\r\n"
+		_ = t.AssertOk(ParseRequestHead(raw, HttpLimits.Default(), var ctx))
+		ctx.AppendBodyBytes(b"secret-payload")
+		ctx.SetHeader("Set-Cookie", "sid=next-secret; HttpOnly")
+		ctx.SetUserValue("tenant", "acme-" + round.ToString())
+		ctx.WriteString("classified-response-body")
+
+		pool.Release(var ctx)
+		t.Assert(ctx.LastZeroizedBytes() > 0, "sensitive rawHead + body + respBody must be volatile-zeroized")
+		t.Assert(ctx.AuditZeroized(), "released RequestCtx must pass full AuditZeroized()")
+		round += 1
+	}
+	let stats = pool.Stats()
+	t.Equal(stats.acquired, 64)
+	t.Equal(stats.released, 64)
+	t.Equal(stats.reused, 63)
+	t.Assert(stats.totalZeroizedBytes > 64 * 100)
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS) {
+	@Test
+	fun TestGracefulShutdownDrainInflightZeroAndSmugglingChaosRace(t: ^testing.Test) {
+		let started = box atomic.I64.New(0)
+		let finished = box atomic.I64.New(0)
+		var router = RadixRouter.New()
+		_ = t.AssertOk(router.Get("/slow") { var ctx =>
+			_ = (*started).FetchAdd(1)
+			time.SleepMillis(25)
+			ctx.Text(200, "drained-ok")
+			_ = (*finished).FetchAdd(1)
+		})
+		_ = t.AssertOk(router.Get("/fast") { var ctx => ctx.Text(200, "fast-ok") })
+
+		var cfg = HttpServerConfig.Default()
+		cfg.readIdleMs = 1500
+		var srv = SmartHttpServer.FromRouter(cfg, router)
+		_ = t.AssertOk(srv.Listen("127.0.0.1", 0u16))
+		_ = t.AssertOk(srv.Start())
+		let addr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), srv.BoundPort())
+
+		// Launch 4 slow in-flight requests + 4 SSRF/smuggling chaos attackers concurrently.
+		let slowOk = box atomic.I64.New(0)
+		let wg = sync.WaitGroup.New()
+		var i: I64 = 0
+		for i < 4 {
+			wg.Add(1)
+			_ = spawn {
+				if let .Ok(c0) = net.TcpStream.Connect(addr) {
+					var cli = c0
+					cli.SetReadTimeout(time.Duration.FromMillis(3000))
+					let req = b"GET /slow HTTP/1.1\r\nHost: drain.local\r\nConnection: close\r\n\r\n"
+					if let .Ok(_) = WriteAllTcp(var cli, req) {
+						if let .Ok(resp) = ReadUntilContains(var cli, "drained-ok", 1024) {
+							if resp.Contains("200 OK") && resp.Contains("drained-ok") {
+								_ = (*slowOk).FetchAdd(1)
+							}
+						}
+					}
+					cli.Close()
+				}
+				wg.Done()
+			}
+			i += 1
+		}
+		var j: I64 = 0
+		for j < 4 {
+			wg.Add(1)
+			_ = spawn {
+				if let .Ok(c0) = net.TcpStream.Connect(addr) {
+					var cli = c0
+					cli.SetReadTimeout(time.Duration.FromMillis(1000))
+					let evil = b"GET http://169.254.169.254/latest/ HTTP/1.1\r\nHost: drain.local\r\n\r\n"
+					_ = WriteAllTcp(var cli, evil)
+					_ = ReadUntilContains(var cli, "400", 512)
+					cli.Close()
+				}
+				wg.Done()
+			}
+			j += 1
+		}
+
+		// Wait until at least one slow request is in-flight, then trigger graceful Shutdown().
+		var waitTicks: I64 = 0
+		for (*started).Load() < 4 && waitTicks < 100 {
+			time.SleepMillis(2)
+			waitTicks += 1
+		}
+		srv.Shutdown()
+		wg.Wait()
+
+		// Every in-flight handler that started MUST have finished cleanly (inflight == 0).
+		t.Equal((*finished).Load(), (*started).Load(), "all started in-flight handlers must drain to 0")
+		t.Equal((*slowOk).Load(), 4, "all 4 in-flight requests must receive 200 OK before drain finishes")
+		t.Equal(srv.ActiveConnections(), 0, "active connections must be 0 after graceful shutdown")
+	}
+}
