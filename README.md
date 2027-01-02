@@ -28,18 +28,18 @@ Pure-Lin high-performance HTTP/1.1 server built directly on [`smart-socket`](htt
 
 ## Installation
 
-Requires Lin `>=0.22.0-rc.1`. In `0.2.0`, `[features] default = []` (plaintext HTTP/1.1 with zero TLS/TLCP bloat):
+Requires Lin `>=0.22.0`. Starting from `0.2.0` (current `0.2.5`), `[features] default = []` (plaintext HTTP/1.1 with zero TLS/TLCP bloat):
 
 ```toml
 [dependencies]
 # Plaintext HTTP/1.1 (default = [], lean 6.0 MiB binary)
-smart_http = { pkg = "lin-community/smart-http", version = "^0.2.0" }
+smart_http = { pkg = "lin-community/smart-http", version = "^0.2.5" }
 
 # Opt-in TLS 1.3 / mTLS
-smart_http = { pkg = "lin-community/smart-http", version = "^0.2.0", features = ["with-tls"] }
+smart_http = { pkg = "lin-community/smart-http", version = "^0.2.5", features = ["with-tls"] }
 
 # Opt-in TLS 1.3 / mTLS + GM/T 0024-2014 SM2 TLCP
-smart_http = { pkg = "lin-community/smart-http", version = "^0.2.0", features = ["with-tls", "with-tlcp"] }
+smart_http = { pkg = "lin-community/smart-http", version = "^0.2.5", features = ["with-tls", "with-tlcp"] }
 ```
 
 ## Quick Start
@@ -121,15 +121,15 @@ OrbStack ARM64 Linux (`Linux 7.2.12`, 12 vCPU, `15.7 GiB` RAM, `golang:1.26.3-bo
 
 ### 3. Sans-IO Core Micro-Benchmarks
 
-Measured with `lin bench 0.22.0-rc.1` (`aarch64-macos`, `--samples 3 --time 150ms`):
+Measured on `smart-http 0.2.5` with `lin bench 0.22.0` (`aarch64-macos`, `--opt speed --samples 3 --time 100ms`):
 
 | Benchmark | Median | Throughput | B/op | allocs/op |
 |---|---:|---:|---:|---:|
-| `BenchParseRequestHead` | **1.0 µs** | **145.3 MB/s** | **0 B** | **0** |
-| `BenchRadixRouterStaticLookup` | **111.8 ns** | — | **0 B** | **0** |
-| `BenchRadixRouterParamLookup` | **627.7 ns** | — | 31 B | 2 |
-| `BenchRequestCtxResetAndZeroize` | **370.9 ns** | — | **0 B** | **0** |
-| `BenchPipelined16CoalescedBatch` | **24.9 µs** | **19.0 MB/s** | **0 B** | **0** |
+| `BenchParseRequestHead` | **1.2 µs** | **127.4 MB/s** | **0 B** | **0** |
+| `BenchRadixRouterStaticLookup` | **104.9 ns** | — | **0 B** | **0** |
+| `BenchRadixRouterParamLookup` | **633.0 ns** | — | 30 B | 2 |
+| `BenchRequestCtxResetAndZeroize` | **401.6 ns** | — | **0 B** | **0** |
+| `BenchPipelined16CoalescedBatch` | **21.8 µs** | **21.7 MB/s** | **0 B** | **0** |
 
 ## License
 

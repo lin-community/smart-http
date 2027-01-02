@@ -68,6 +68,10 @@ jobs:
         if: runner.os == 'Linux'
         run: lin test --no-cache --race -v .
 
+      - name: Run tests with UBSan
+        if: runner.os == 'Linux'
+        run: lin test --no-cache --ubsan -v .
+
       - name: Check & test TLS/TLCP features (Linux)
         if: runner.os == 'Linux'
         run: |

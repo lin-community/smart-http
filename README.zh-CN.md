@@ -28,18 +28,18 @@
 
 ## 安装
 
-要求 Lin `>=0.22.0-rc.1`。`0.2.0` 默认 `[features] default = []`（纯明文 HTTP/1.1，零加密包冗余）：
+要求 Lin `>=0.22.0`。自 `0.2.0` 起（当前 `0.2.5`）默认 `[features] default = []`（纯明文 HTTP/1.1，零加密包冗余）：
 
 ```toml
 [dependencies]
 # 纯明文 HTTP/1.1（默认 default = []，精简 6.0 MiB 二进制）
-smart_http = { pkg = "lin-community/smart-http", version = "^0.2.0" }
+smart_http = { pkg = "lin-community/smart-http", version = "^0.2.5" }
 
 # 按需启用 TLS 1.3 / mTLS
-smart_http = { pkg = "lin-community/smart-http", version = "^0.2.0", features = ["with-tls"] }
+smart_http = { pkg = "lin-community/smart-http", version = "^0.2.5", features = ["with-tls"] }
 
 # 按需启用 TLS 1.3 / mTLS + 国密 GM/T 0024-2014 SM2 TLCP
-smart_http = { pkg = "lin-community/smart-http", version = "^0.2.0", features = ["with-tls", "with-tlcp"] }
+smart_http = { pkg = "lin-community/smart-http", version = "^0.2.5", features = ["with-tls", "with-tlcp"] }
 ```
 
 ## 快速开始
@@ -121,15 +121,15 @@ OrbStack ARM64 Linux（`Linux 7.2.12`，12 核，`15.7 GiB` 内存，`golang:1.2
 
 ### 3. Sans-IO 核心微基准
 
-实测于 `lin bench 0.22.0-rc.1`（`aarch64-macos`，`--samples 3 --time 150ms`）：
+实测于 `smart-http 0.2.5`、`lin bench 0.22.0`（`aarch64-macos`，`--opt speed --samples 3 --time 100ms`）：
 
 | 基准项 | 中位数 | 吞吐 | B/op | allocs/op |
 |---|---:|---:|---:|---:|
-| `BenchParseRequestHead` | **1.0 µs** | **145.3 MB/s** | **0 B** | **0** |
-| `BenchRadixRouterStaticLookup` | **111.8 ns** | — | **0 B** | **0** |
-| `BenchRadixRouterParamLookup` | **627.7 ns** | — | 31 B | 2 |
-| `BenchRequestCtxResetAndZeroize` | **370.9 ns** | — | **0 B** | **0** |
-| `BenchPipelined16CoalescedBatch` | **24.9 µs** | **19.0 MB/s** | **0 B** | **0** |
+| `BenchParseRequestHead` | **1.2 µs** | **127.4 MB/s** | **0 B** | **0** |
+| `BenchRadixRouterStaticLookup` | **104.9 ns** | — | **0 B** | **0** |
+| `BenchRadixRouterParamLookup` | **633.0 ns** | — | 30 B | 2 |
+| `BenchRequestCtxResetAndZeroize` | **401.6 ns** | — | **0 B** | **0** |
+| `BenchPipelined16CoalescedBatch` | **21.8 µs** | **21.7 MB/s** | **0 B** | **0** |
 
 ## 许可证
 

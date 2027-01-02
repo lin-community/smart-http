@@ -1,0 +1,452 @@
+//! Permanent golden regression, HTTP/1.1 smuggling, boundary limits, malformed/truncated/overflow
+//! chunked body, and live loopback timeout + premature EOF security/negative test suite.
+
+@file:When(BuildTarget.IS_TEST)
+
+import bytes
+import core.atomic
+import std.net
+import std.testing
+import std.time
+
+fun AssertHeadRejectedWithKind(
+	t: ^testing.Test,
+	raw: Slice[U8],
+	limits: HttpLimits,
+	wantStatus: I64,
+	wantKind: HttpErrorKind,
+	label: String,
+) {
+	var ctx = RequestCtx.New(1)
+	match ParseRequestHead(raw, limits, var ctx) {
+		.Ok(.Complete(_, _, _)) => t.Fail("expected rejection (" + wantStatus.ToString() + ") for: " + label)
+		.Ok(.Incomplete) => t.Fail("expected rejection (got Incomplete) for: " + label)
+		.Err(err) => {
+			if err.statusCode != wantStatus {
+				t.Fail(label + ": expected status " + wantStatus.ToString() + ", got " + err.ToString())
+			}
+			if !err.kind.Eq(wantKind) {
+				t.Fail(label + ": expected kind " + wantKind.ToString() + ", got " + err.ToString())
+			}
+		}
+	}
+}
+
+@Test
+fun TestSecurityConflictingTeClAndDuplicateClSmugglingGolden(t: ^testing.Test) {
+	let lim = HttpLimits.Default()
+
+	// 1. Conflicting Transfer-Encoding: chunked + Content-Length (both orders, mixed case, CL=0, HTTP/1.0)
+	let conflictingCases: List[Slice[U8]] = [
+		b"POST /submit HTTP/1.1\r\nHost: sec.local\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n0\r\n\r\n",
+		b"POST /submit HTTP/1.1\r\nHost: sec.local\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+		b"POST /submit HTTP/1.1\r\nHost: sec.local\r\ntRaNsFeR-eNcOdInG: CHUNKED\r\ncOnTeNt-LeNgTh: 0\r\n\r\n0\r\n\r\n",
+		b"POST /submit HTTP/1.0\r\nHost: sec.local\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+	]
+	var i: I64 = 0
+	for i < conflictingCases.Len() {
+		AssertHeadRejectedWithKind(
+			t,
+			conflictingCases[i],
+			lim,
+			400,
+			.SmugglingRejected,
+			"conflicting TE+CL #" + i.ToString(),
+		)
+		i += 1
+	}
+
+	// 2. Duplicate differing & identical Content-Length headers + comma-separated Content-Length
+	let dupClCases: List[Slice[U8]] = [
+		b"POST /submit HTTP/1.1\r\nHost: sec.local\r\nContent-Length: 4\r\nContent-Length: 12\r\n\r\n1234",
+		b"POST /submit HTTP/1.1\r\nHost: sec.local\r\nContent-Length: 0\r\nContent-Length: 7\r\n\r\n",
+		b"POST /submit HTTP/1.1\r\nHost: sec.local\r\nContent-Length: 6\r\nContent-Length: 6\r\n\r\n123456",
+		b"POST /submit HTTP/1.1\r\nHost: sec.local\r\nContent-Length: 4, 12\r\n\r\n1234",
+		b"POST /submit HTTP/1.1\r\nHost: sec.local\r\nContent-Length: 4, 4\r\n\r\n1234",
+	]
+	i = 0
+	for i < dupClCases.Len() {
+		AssertHeadRejectedWithKind(t, dupClCases[i], lim, 400, .SmugglingRejected, "duplicate CL #" + i.ToString())
+		i += 1
+	}
+
+	// 3. Engine-level smuggling guard: pipelined smuggled second request MUST NOT execute!
+	let smuggleWithTail = b"POST /a HTTP/1.1\r\nHost: sec.local\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n0\r\n\r\nGET /admin HTTP/1.1\r\nHost: sec.local\r\n\r\n"
+	var pool = RequestCtxPool.New(4)
+	var eng = HttpConnEngine.New(HttpServerConfig.Default(), "127.0.0.1:9101", false, "")
+	let handlerCalls = box 0
+	let wireOut = List[U8].New()
+	let step = eng.Feed(
+		smuggleWithTail,
+		var pool,
+		(var ctx) => {
+			*handlerCalls = *handlerCalls + 1
+			ctx.Text(200, "pwned")
+		},
+		out => bytes.AppendSlice(wireOut, out),
+	)
+	t.Equal(*handlerCalls, 0, "handler must never execute on TE+CL smuggling attempt")
+	t.Equal(step.requestsCompleted, 0)
+	t.Assert(step.shouldClose, "smuggling attempt must force connection close")
+	let respText = String.FromBytes(wireOut.AsSlice())
+	t.Assert(respText.Contains("HTTP/1.1 400 Bad Request"))
+	t.Assert(respText.Contains("Connection: close"))
+	eng.Cleanup(var pool)
+
+	// Duplicate differing CL through engine also forces close without executing handler or tail
+	let dupWithTail = b"POST /a HTTP/1.1\r\nHost: sec.local\r\nContent-Length: 3\r\nContent-Length: 9\r\n\r\nabcGET /admin HTTP/1.1\r\nHost: sec.local\r\n\r\n"
+	var eng2 = HttpConnEngine.New(HttpServerConfig.Default(), "127.0.0.1:9102", false, "")
+	let wireOut2 = List[U8].New()
+	let step2 = eng2.Feed(
+		dupWithTail,
+		var pool,
+		(var ctx) => {
+			*handlerCalls = *handlerCalls + 1
+			ctx.Text(200, "pwned")
+		},
+		out => bytes.AppendSlice(wireOut2, out),
+	)
+	t.Equal(*handlerCalls, 0, "handler must never execute on duplicate differing CL")
+	t.Equal(step2.requestsCompleted, 0)
+	t.Assert(step2.shouldClose)
+	t.Assert(String.FromBytes(wireOut2.AsSlice()).Contains("HTTP/1.1 400 Bad Request"))
+	eng2.Cleanup(var pool)
+}
+
+@Test
+fun TestSecurityLimitsOversizedHeadersReqLineAndCrlfInjectionGolden(t: ^testing.Test) {
+	let lim = HttpLimits{
+		maxUriBytes: 20
+		maxMethodBytes: 8
+		maxHeaderLineBytes: 36
+		maxHeaderBytes: 120
+		maxHeaderCount: 3
+		maxBodyBytes: 64
+		maxBufferedBodyBytes: 32
+		maxChunkExtBytes: 12
+		maxTrailerCount: 2
+		maxTrailerBytes: 48
+		maxDrainBytes: 32
+	}
+
+	// 1. Exact boundary accepted: URI=20, headerCount=3, head<=120
+	var okCtx = RequestCtx.New(1)
+	let boundaryOk = b"GET /1234567890123456789 HTTP/1.1\r\nHost: a.b\r\nX-1: 1\r\nX-2: 2\r\n\r\n"
+	match ParseRequestHead(boundaryOk, lim, var okCtx) {
+		.Ok(.Complete(_, _, _)) => t.Equal(okCtx.Path(), "/1234567890123456789")
+		_ => t.Fail("exact boundary request should be accepted")
+	}
+
+	// 2. Oversized request-target (21 > 20) and unterminated oversized request-line -> 414 UriTooLong
+	AssertHeadRejectedWithKind(
+		t,
+		b"GET /12345678901234567890 HTTP/1.1\r\nHost: a.b\r\n\r\n",
+		lim,
+		414,
+		.UriTooLong,
+		"URI 21B > maxUriBytes 20B",
+	)
+	AssertHeadRejectedWithKind(
+		t,
+		b"GET /01234567890123456789012345678901234567890123456789",
+		lim,
+		414,
+		.UriTooLong,
+		"unterminated oversized request-line",
+	)
+	// Oversized method token (> 8B) -> 400 BadRequest
+	AssertHeadRejectedWithKind(
+		t,
+		b"LONGMETHOD / HTTP/1.1\r\nHost: a.b\r\n\r\n",
+		lim,
+		400,
+		.BadRequest,
+		"method > maxMethodBytes",
+	)
+
+	// 3. Too many headers (4 > 3) -> 431 HeadersTooLarge
+	AssertHeadRejectedWithKind(
+		t,
+		b"GET /ok HTTP/1.1\r\nHost: a\r\nX-1: 1\r\nX-2: 2\r\nX-3: 3\r\n\r\n",
+		lim,
+		431,
+		.HeadersTooLarge,
+		"4 headers > maxHeaderCount 3",
+	)
+
+	// 4. Oversized single header line (> 36B) and oversized total header block (> 120B, both closed & slowloris) -> 431
+	AssertHeadRejectedWithKind(
+		t,
+		b"GET /ok HTTP/1.1\r\nHost: a\r\nX-Big: 0123456789012345678901234567890\r\n\r\n",
+		lim,
+		431,
+		.HeadersTooLarge,
+		"single header line > 36B",
+	)
+	AssertHeadRejectedWithKind(
+		t,
+		b"GET /ok HTTP/1.1\r\nHost: a.local\r\nX-A: 12345678901234567890\r\nX-B: 12345678901234567890\r\nX-C: 12345678901234567890\r\n\r\n",
+		lim,
+		431,
+		.HeadersTooLarge,
+		"total header block > 120B",
+	)
+	AssertHeadRejectedWithKind(
+		t,
+		b"GET /ok HTTP/1.1\r\nHost: a.local\r\nX-A: 123456789012345678901234\r\nX-B: 123456789012345678901234\r\nX-C: 123456789012345678901234",
+		lim,
+		431,
+		.HeadersTooLarge,
+		"pre-delimiter slowloris > 120B",
+	)
+
+	// 5. Invalid CRLF / bare CR / bare LF / obs-fold / inbound & outbound CRLF injection
+	let crlfVectors: List[Slice[U8]] = [
+		b"GET /ok HTTP/1.1\nHost: a\r\n\r\n",
+		b"GET /ok HTTP/1.1\rHost: a\r\n\r\n",
+		b"GET /ok HTTP/1.1\r\nHost: a\n\r\n",
+		b"GET /ok HTTP/1.1\r\nHost: a\rX-B: 1\r\n\r\n",
+		b"GET /ok HTTP/1.1\r\nHost: a\r\nX-Inject: ok\rX-Evil: 1\r\n\r\n",
+		b"GET /ok HTTP/1.1\r\nHost: a\r\nX-Fold: 1\r\n 2\r\n\r\n",
+		b"\r\nGET /ok HTTP/1.1\r\nHost: a\r\n\r\n",
+	]
+	var i: I64 = 0
+	for i < crlfVectors.Len() {
+		AssertHeadRejectedWithKind(
+			t,
+			crlfVectors[i],
+			lim,
+			400,
+			.SmugglingRejected,
+			"CRLF injection vector #" + i.ToString(),
+		)
+		i += 1
+	}
+
+	// Outbound response-splitting CRLF injection guard
+	var respCtx = RequestCtx.New(7)
+	let splitErr = t.AssertErr(respCtx.SetHeaderChecked("Location", "/ok\r\nSet-Cookie: sid=evil"))
+	t.Equal(splitErr.kind, .SmugglingRejected)
+	respCtx.AddHeader("X-Custom", "a\nb")
+	t.Assert(respCtx.HasInvalidRespHeader())
+	let encOut = List[U8].New()
+	let encErr = t.AssertErr(EncodeResponse(respCtx, "smart-http/0.2", encOut))
+	t.Equal(encErr.kind, .SmugglingRejected)
+	t.Equal(encOut.Len(), 0)
+}
+
+@Test
+fun TestSecurityMalformedTruncatedAndOverflowChunkedBodyGolden(t: ^testing.Test) {
+	let lim = HttpLimits{
+		maxUriBytes: 64
+		maxMethodBytes: 16
+		maxHeaderLineBytes: 64
+		maxHeaderBytes: 256
+		maxHeaderCount: 8
+		maxBodyBytes: 16
+		maxBufferedBodyBytes: 16
+		maxChunkExtBytes: 8
+		maxTrailerCount: 2
+		maxTrailerBytes: 64
+		maxDrainBytes: 16
+	}
+
+	// 1. Malformed & hex-overflow chunked streams -> 400 SmugglingRejected
+	let malformedChunks: List[Slice[U8]] = [
+		b"ZZ\r\nab\r\n0\r\n\r\n",
+		b" 4\r\nabcd\r\n0\r\n\r\n",
+		b"+4\r\nabcd\r\n0\r\n\r\n",
+		b"-4\r\nabcd\r\n0\r\n\r\n",
+		b"4x\r\nabcd\r\n0\r\n\r\n",
+		b"4\nabcd\r\n0\r\n\r\n",
+		b"4\r\nabcd\n0\r\n\r\n",
+		b"4\r\nabcdXY0\r\n\r\n",
+		b"4;ext=0123456789\r\nabcd\r\n0\r\n\r\n",
+		b"1000000000000000\r\n0\r\n\r\n",
+		b"FFFFFFFFFFFFFFFF\r\n0\r\n\r\n",
+		b"0\r\nContent-Length: 5\r\n\r\n",
+		b"0\r\nTransfer-Encoding: chunked\r\n\r\n",
+		b"0\r\nHost: evil.local\r\n\r\n",
+	]
+	var i: I64 = 0
+	for i < malformedChunks.Len() {
+		var dec = BodyDecoder.New(.Chunked, lim)
+		let tr = List[HeaderEntry].New()
+		match dec.Feed(malformedChunks[i], _c => .Ok(.()), tr) {
+			.Ok(_) => t.Fail("expected chunked error for vector #" + i.ToString())
+			.Err(e) => {
+				t.Equal(e.statusCode, 400)
+				t.Equal(e.kind, .SmugglingRejected)
+			}
+		}
+		i += 1
+	}
+
+	// 2. Truncated chunked frames: incomplete MUST NOT finish or invoke handler
+	let truncatedChunks: List[Slice[U8]] = [
+		b"5", b"5\r\nhel", b"5\r\nhello\r", b"5\r\nhello\r\n", b"5\r\nhello\r\n0\r\n",
+	]
+	var pool = RequestCtxPool.New(4)
+	var cfg = HttpServerConfig.Default()
+	cfg.limits = lim
+	i = 0
+	for i < truncatedChunks.Len() {
+		let wire = List[U8].WithCapacity(128)
+		bytes.AppendSlice(wire, b"POST /c HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n")
+		bytes.AppendSlice(wire, truncatedChunks[i])
+		var eng = HttpConnEngine.New(cfg, "127.0.0.1:9110", false, "")
+		let called = box false
+		let step = eng.Feed(wire.AsSlice(), var pool, (var ctx) => {
+			*called = true
+			ctx.Text(200, "bad")
+		}) { _out => }
+		t.Assert(!(*called), "truncated chunk #" + i.ToString() + " must not invoke handler")
+		t.Equal(step.requestsCompleted, 0)
+		t.Assert(!step.shouldClose)
+		eng.Cleanup(var pool)
+		i += 1
+	}
+
+	// 3. Cumulative body-size overflow across multiple chunks: 16B allowed, 17B -> 413 PayloadTooLarge
+	var decOk = BodyDecoder.New(.Chunked, lim)
+	let trOk = List[HeaderEntry].New()
+	let stepOk = t.AssertOk(decOk.Feed(b"8\r\n12345678\r\n8\r\nabcdefgh\r\n0\r\n\r\n", _c => .Ok(.()), trOk))
+	t.Assert(stepOk.done)
+	t.Equal(decOk.TotalBytes(), 16)
+
+	var decOver = BodyDecoder.New(.Chunked, lim)
+	let trOver = List[HeaderEntry].New()
+	let errOver = t.AssertErr(decOver.Feed(b"8\r\n12345678\r\n9\r\nabcdefghi\r\n0\r\n\r\n", _c => .Ok(.()), trOver))
+	t.Equal(errOver.statusCode, 413)
+	t.Equal(errOver.kind, .PayloadTooLarge)
+
+	// Engine fails closed with 413 + Connection: close on multi-chunk overflow
+	var engOver = HttpConnEngine.New(cfg, "127.0.0.1:9111", false, "")
+	let overOut = List[U8].New()
+	let overWire = b"POST /c HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n8\r\n12345678\r\n9\r\n"
+	let overStep = engOver.Feed(
+		overWire,
+		var pool,
+		(var ctx) => ctx.Text(200, "nope"),
+		out => bytes.AppendSlice(overOut, out),
+	)
+	t.Assert(overStep.shouldClose)
+	let overResp = String.FromBytes(overOut.AsSlice())
+	t.Assert(overResp.Contains("HTTP/1.1 413 Payload Too Large"))
+	t.Assert(overResp.Contains("Connection: close"))
+	engOver.Cleanup(var pool)
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS) {
+	@Test
+	fun TestNetSecurityTimeoutPrematureEofAndBoundaryRejections(t: ^testing.Test) {
+		let postHits = box atomic.I64.New(0)
+		var router = RadixRouter.New()
+		_ = t.AssertOk(router.Get("/health", (var ctx) => ctx.Text(200, "healthy")))
+		_ = t.AssertOk(router.Post("/upload") { var ctx =>
+			_ = (*postHits).FetchAdd(1)
+			ctx.Text(200, "len=" + ctx.Body().Len().ToString())
+		})
+
+		var cfg = HttpServerConfig.Default()
+		cfg.readIdleMs = 150
+		cfg.limits.maxUriBytes = 32
+		cfg.limits.maxHeaderCount = 4
+		cfg.limits.maxHeaderBytes = 160
+		cfg.limits.maxBodyBytes = 64
+		cfg.limits.maxBufferedBodyBytes = 64
+
+		var srv = SmartHttpServer.FromRouter(cfg, router)
+		_ = t.AssertOk(srv.Listen("127.0.0.1", 0u16))
+		_ = t.AssertOk(srv.Start())
+		let port = srv.BoundPort()
+
+		// 1. Live premature EOF cases: mid-request-line, mid-headers, mid-CL-body, mid-chunked-body
+		let truncatedWires: List[Slice[U8]] = [
+			b"POST /up",
+			b"POST /upload HTTP/1.1\r\nHost: sec.local\r\n",
+			b"POST /upload HTTP/1.1\r\nHost: sec.local\r\nContent-Length: 32\r\n\r\nonly-10-by",
+			b"POST /upload HTTP/1.1\r\nHost: sec.local\r\nTransfer-Encoding: chunked\r\n\r\nA\r\nhalf",
+		]
+		var i: I64 = 0
+		for i < truncatedWires.Len() {
+			var cli = ConnectLoopback(t, port)
+			_ = t.AssertOk(WriteAllTcp(var cli, truncatedWires[i]))
+			cli.Close()
+			i += 1
+		}
+
+		// 2. Live request read-idle timeout: send partial headers and stall -> server closes cleanly
+		var slowCli = ConnectLoopback(t, port)
+		_ = t.AssertOk(WriteAllTcp(var slowCli, b"GET /health HTTP/1.1\r\nHost: slow.local\r\n"))
+		slowCli.SetReadTimeout(time.Duration.FromMillis(2000))
+		let probeBuf = List[U8].WithCapacity(64)
+		let t0 = time.Instant.Now()
+		var closedByServer = false
+		match slowCli.Read(probeBuf, 64) {
+			.Ok(n) => {
+				if n == 0 {
+					closedByServer = true
+				}
+			}
+			.Err(_) => {
+				// Peer RST/close on idle timeout also confirms server dropped the stalled socket
+				closedByServer = true
+			}
+		}
+		let waitedMs = t0.Elapsed().AsMillis()
+		slowCli.Close()
+		t.Assert(closedByServer, "stalled partial HTTP request must be closed by server readIdleMs timeout")
+		t.Assert(waitedMs < 1800, "readIdleMs=150 timeout took too long: " + waitedMs.ToString() + "ms")
+
+		// 3. Live boundary rejections: 400 (TE+CL, dup CL, malformed chunk), 414 (URI), 431 (headers), 413 (body)
+		let liveBadWires: List[Slice[U8]] = [
+			b"POST /upload HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n0\r\n\r\n",
+			b"POST /upload HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nContent-Length: 8\r\n\r\n1234",
+			b"GET /012345678901234567890123456789012345 HTTP/1.1\r\nHost: a\r\n\r\n",
+			b"GET /health HTTP/1.1\r\nHost: a\r\nX-1: 1\r\nX-2: 2\r\nX-3: 3\r\nX-4: 4\r\n\r\n",
+			b"POST /upload HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\nZZZ\r\n",
+			b"POST /upload HTTP/1.1\r\nHost: a\r\nContent-Length: 100\r\n\r\n",
+		]
+		let wantCodes: List[String] = [
+			"HTTP/1.1 400 Bad Request",
+			"HTTP/1.1 400 Bad Request",
+			"HTTP/1.1 414 URI Too Long",
+			"HTTP/1.1 431 Request Header Fields Too Large",
+			"HTTP/1.1 400 Bad Request",
+			"HTTP/1.1 413 Payload Too Large",
+		]
+		i = 0
+		for i < liveBadWires.Len() {
+			var cli = ConnectLoopback(t, port)
+			_ = t.AssertOk(WriteAllTcp(var cli, liveBadWires[i]))
+			let resp = t.AssertOk(ReadUntilContains(var cli, "Connection: close", 4096))
+			t.Assert(
+				resp.Contains(wantCodes[i]),
+				"live case #" + i.ToString() + " expected " + wantCodes[i] + ", got: " + resp,
+			)
+			t.Assert(resp.Contains("Connection: close"))
+			cli.Close()
+			i += 1
+		}
+
+		// 4. Verify zero premature/malformed requests ever reached /upload, and healthy keep-alive still works
+		t.Equal((*postHits).Load(), 0, "premature EOF / smuggling / malformed requests must never reach handler")
+
+		var okCli = ConnectLoopback(t, port)
+		_ = t.AssertOk(WriteAllTcp(var okCli, b"GET /health HTTP/1.1\r\nHost: ok.local\r\n\r\n"))
+		let r1 = t.AssertOk(ReadUntilContains(var okCli, "healthy", 4096))
+		t.Assert(r1.Contains("HTTP/1.1 200 OK"))
+		_ = t.AssertOk(WriteAllTcp(
+			var okCli,
+			b"POST /upload HTTP/1.1\r\nHost: ok.local\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+		))
+		let r2 = t.AssertOk(ReadUntilContains(var okCli, "len=5", 4096))
+		t.Assert(r2.Contains("HTTP/1.1 200 OK"))
+		okCli.Close()
+
+		t.Equal((*postHits).Load(), 1)
+		srv.Shutdown()
+		t.Equal(srv.ActiveConnections(), 0)
+	}
+}
