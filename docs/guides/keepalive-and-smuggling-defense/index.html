@@ -1,0 +1,315 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Keep-Alive &amp; RFC 9112 Smuggling Defense Guide · smart-http 0.2.5 for Lin Lang</title>
+  <meta name="description" content="Production engineering guide for smart-http 0.2.5 in the Lin Programming Language: hardening HttpLimits against HTTP request smuggling, streaming bounded bodies, pooled RequestCtx volatile zeroization, coalesced pipelining, TLS 1.3/mTLS, GM/T 0024 SM2 TLCP, and WebSocket upgrades.">
+  <link rel="canonical" href="https://lin-community.github.io/smart-http/guides/keepalive-and-smuggling-defense/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/smart-http/guides/keepalive-and-smuggling-defense/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/smart-http/guides/keepalive-and-smuggling-defense/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="../../llms.txt">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="smart-http · Lin Programming Language">
+  <meta property="og:title" content="Keep-Alive &amp; RFC 9112 Smuggling Defense Guide · smart-http 0.2.5">
+  <meta property="og:description" content="Configure HttpLimits, O(chunk) streaming, RequestCtx volatile zeroization, ShouldFlushNow pipelined batching, TLS 1.3/mTLS, GM TLCP, and SwitchableProtocol upgrades in Lin Lang.">
+  <meta property="og:url" content="https://lin-community.github.io/smart-http/guides/keepalive-and-smuggling-defense/">
+  <meta property="og:image" content="https://lin-community.github.io/smart-http/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Keep-Alive &amp; RFC 9112 Smuggling Defense Guide · smart-http 0.2.5 (Lin Lang)">
+  <meta name="twitter:description" content="Hardening smart-http 0.2.5 with Gate 1-4 controls, bounded streaming, volatile zeroization, and opt-in TLS 1.3 / GM TLCP.">
+  <meta name="twitter:image" content="https://lin-community.github.io/smart-http/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "Keep-Alive Coalescing, Bounded Streaming & RFC 9112 Smuggling Defense in smart-http 0.2.5",
+    "description": "Production configuration guide for smart-http 0.2.5 in the Lin Programming Language.",
+    "url": "https://lin-community.github.io/smart-http/guides/keepalive-and-smuggling-defense/",
+    "about": {
+      "@type": "SoftwareSourceCode",
+      "name": "smart-http",
+      "softwareVersion": "0.2.5",
+      "programmingLanguage": "Lin",
+      "license": "https://www.apache.org/licenses/LICENSE-2.0",
+      "codeRepository": "https://github.com/lin-community/smart-http",
+      "url": "https://lin-community.github.io/smart-http/"
+    }
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="../../assets/logo.svg">
+  <link rel="preload" href="../../assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      let theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try {
+        const saved = localStorage.getItem("lin-doc-theme");
+        if (saved === "light" || saved === "dark") theme = saved;
+      } catch {}
+      root.dataset.theme = theme;
+    })();
+  </script>
+  <link rel="stylesheet" href="../../index.css">
+</head>
+<body>
+  <svg hidden aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-copy" viewBox="0 0 24 24"><path d="M9 10a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H10a1 1 0 0 1-1-1ZM5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></symbol>
+    <symbol id="i-tick" viewBox="0 0 24 24"><path d="m4 12 5 5 11-11"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M5 5l14 14M5 19 19 5"/></symbol>
+  </svg>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="../../">
+        <img class="brand-logo" src="../../assets/logo.svg" width="30" height="30" alt="">
+        <span class="brand-word">smart-http</span>
+        <span class="brand-ver">v0.2.5</span>
+      </a>
+      <nav class="main-nav" id="mainNav" aria-label="Primary">
+        <a href="../../">Home</a>
+        <a href="../../zh/">中文</a>
+        <a href="../../vs/hyper-fasthttp-undertow/">vs hyper / fasthttp / Undertow</a>
+        <a href="../../llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="Toggle theme">
+          <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
+          <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
+        </button>
+        <button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Toggle menu" aria-expanded="false" aria-controls="mainNav">
+          <svg class="icon icon-menu" aria-hidden="true"><use href="#i-menu"></use></svg>
+          <svg class="icon icon-close" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="subpage-main">
+    <div class="container">
+      <article class="subpage-article">
+        <div class="subpage-crumb">
+          <a href="../../">smart-http</a>
+          <span>/</span>
+          <span>Guides</span>
+        </div>
+
+        <h1>Keep-Alive Coalescing, Bounded Streaming &amp; RFC 9112 Smuggling Defense</h1>
+        <p class="subpage-lead">
+          A practical configuration playbook for deploying <strong>smart-http 0.2.5</strong> in the <strong>Lin Programming Language</strong> — tuning <code>HttpLimits</code>, streaming large uploads in constant memory, auditing <code>RequestCtx</code> volatile zeroization, and attaching TLS 1.3/mTLS, GM/T 0024 SM2 TLCP, or RFC 6455 WebSocket upgrades.
+        </p>
+
+        <h2>1. Hardening <code>HttpLimits</code> (Gate 1 Anti-Smuggling &amp; Slowloris Caps)</h2>
+        <p>
+          Every request passes through <code>ParseRequestHead</code> (128-bit <code>core.simd.U8x16</code> CRLF/NUL scanning + 256-byte const LUT token validation, <code>1.2 &mu;s</code> and <code>0 B/op</code>). All smuggling violations return <code>400 Bad Request</code> with <code>Connection: close</code>, while resource budgets emit exact RFC 9110 status codes even before <code>\r\n\r\n</code> arrives.
+        </p>
+
+        <div class="subpage-table-wrap">
+          <table class="subpage-table">
+            <thead>
+              <tr>
+                <th>Field (<code>HttpLimits</code>)</th>
+                <th>Default</th>
+                <th>Wire Error</th>
+                <th>Protection</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>maxUriBytes</code></td>
+                <td><code>8_192</code></td>
+                <td><code>414 URI Too Long</code></td>
+                <td>Caps request-target length before allocation</td>
+              </tr>
+              <tr>
+                <td><code>maxHeaderLineBytes</code></td>
+                <td><code>8_192</code></td>
+                <td><code>431 Headers Too Large</code></td>
+                <td>Bounds single header line during fused scan</td>
+              </tr>
+              <tr>
+                <td><code>maxHeaderBytes</code> / <code>maxHeaderCount</code></td>
+                <td><code>65_536</code> / <code>100</code></td>
+                <td><code>431 Headers Too Large</code></td>
+                <td>Pre-delimiter slowloris cap &amp; header-flood guard</td>
+              </tr>
+              <tr>
+                <td><code>maxBodyBytes</code> / <code>maxBufferedBodyBytes</code></td>
+                <td><code>10_485_760</code> / <code>2_097_152</code></td>
+                <td><code>413 Payload Too Large</code></td>
+                <td>Rejects oversized CL in head parser or mid-stream chunked</td>
+              </tr>
+              <tr>
+                <td><code>maxChunkExtBytes</code></td>
+                <td><code>256</code></td>
+                <td><code>400 Bad Request</code></td>
+                <td>Prevents chunk-extension abuse</td>
+              </tr>
+              <tr>
+                <td><code>maxTrailerCount</code> / <code>maxTrailerBytes</code></td>
+                <td><code>16</code> / <code>4_096</code></td>
+                <td><code>431 Headers Too Large</code></td>
+                <td>Caps chunked trailers; forbids <code>Content-Length</code>/<code>Transfer-Encoding</code>/<code>Host</code></td>
+              </tr>
+              <tr>
+                <td><code>maxDrainBytes</code></td>
+                <td><code>65_536</code></td>
+                <td><code>Connection: close</code></td>
+                <td>Drains small unread bodies safely; closes oversized unread payloads</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h2>2. Bounded O(chunk) Streaming &amp; Coalesced Keep-Alive (Gates 2 &amp; 4)</h2>
+        <p>
+          For endpoints accepting multi-megabyte uploads, attach <code>WithStreamBodyHandler</code> so <code>BodyDecoder</code> delivers bounded slices via <code>StreamBodyEvent.Head</code>, <code>.Chunk(Slice[U8])</code>, and <code>.End</code> without buffering the full body in <code>RequestCtx</code>. Meanwhile, Gate 4 evaluates <code>ShouldFlushNow(keepAlive, bufferedInputLen, outBufLen, flushThreshold)</code> so single-request keep-alive flushes with zero delay while 16-deep pipelines coalesce into one write batch.
+        </p>
+
+        <div class="subpage-code-block">
+          <div class="code-window compact">
+            <div class="window-head">
+              <div class="window-dots" aria-hidden="true"><i></i><i></i><i></i></div>
+              <span class="window-title">src/main.lin</span>
+              <button class="copy-btn" type="button" data-copy="import smart_http
+
+pub fun Main() {
+	var cfg = smart_http.HttpServerConfig.Default()
+	cfg.limits.maxHeaderBytes = 32_768
+	cfg.limits.maxBodyBytes = 10_485_760
+	cfg.limits.maxDrainBytes = 65_536
+	cfg.maxKeepAliveRequests = 0
+	cfg.flushThreshold = 32_768
+	cfg.noDelay = true
+
+	var router = smart_http.RadixRouter.New()
+	_ = router.Get(&quot;/ping&quot;, (var ctx) =&gt; ctx.Text(200, &quot;pong&quot;))
+
+	var srv = smart_http.SmartHttpServer.FromRouter(cfg, router)
+		.WithStreamBodyHandler((var ctx, ev) =&gt; match ev {
+			.Head =&gt; {}
+			.Chunk(chunk) =&gt; { _ = chunk.Len() }
+			.End =&gt; ctx.Text(200, &quot;uploaded&quot;)
+		})
+	_ = srv.Listen(&quot;127.0.0.1&quot;, 8080u16)
+	_ = srv.Serve()
+}">
+                <svg class="icon icon-copy" aria-hidden="true"><use href="#i-copy"></use></svg>
+                <svg class="icon icon-tick" aria-hidden="true"><use href="#i-tick"></use></svg>
+                <span>Copy</span>
+              </button>
+            </div>
+            <pre class="code-body"><code>import smart_http
+
+pub fun Main() {
+	var cfg = smart_http.HttpServerConfig.Default()
+	cfg.limits.maxHeaderBytes = 32_768
+	cfg.limits.maxBodyBytes = 10_485_760
+	cfg.limits.maxDrainBytes = 65_536
+	cfg.maxKeepAliveRequests = 0
+	cfg.flushThreshold = 32_768
+	cfg.noDelay = true
+
+	var router = smart_http.RadixRouter.New()
+	_ = router.Get("/ping", (var ctx) =&gt; ctx.Text(200, "pong"))
+
+	var srv = smart_http.SmartHttpServer.FromRouter(cfg, router)
+		.WithStreamBodyHandler((var ctx, ev) =&gt; match ev {
+			.Head =&gt; {}
+			.Chunk(chunk) =&gt; { _ = chunk.Len() }
+			.End =&gt; ctx.Text(200, "uploaded")
+		})
+	_ = srv.Listen("127.0.0.1", 8080u16)
+	_ = srv.Serve()
+}</code></pre>
+          </div>
+        </div>
+
+        <h2>3. Auditing Pooled <code>RequestCtx</code> Hygiene (Gate 3)</h2>
+        <p>
+          Every pooled <code>RequestCtx</code> runs <code>Reset()</code> before reuse: materialized header/query/param/cookie slices are overwritten with empty structs, and any touched body, response, or sensitive request head (detected by <code>IsSensitiveHeaderBytes</code> for <code>Authorization</code>, <code>Proxy-Authorization</code>, <code>Cookie</code>, <code>Set-Cookie</code>, <code>X-Api-Key</code>, <code>X-Auth-Token</code>, <code>X-Csrf-Token</code>, <code>X-Session-Id</code>) is scrubbed with aligned <code>core.mem.VolatileWrite</code> stores.
+        </p>
+        <p>
+          Inspect live zeroization and connection counters at runtime with <code>server.PoolStats()</code> (returning <code>acquired</code>, <code>released</code>, <code>reused</code>, <code>totalZeroizedBytes</code>, <code>pooledLen</code>) and <code>server.Monitor()</code> (<code>0 B/op</code> atomic snapshot from <code>smart-socket</code>).
+        </p>
+
+        <h2>4. Opt-In TLS 1.3 / mTLS &amp; GM/T 0024 SM2 Dual-Cert TLCP</h2>
+        <p>
+          <code>smart-http 0.2.5</code> ships with <code>[features] default = []</code> so plaintext builds stay lean (<code>2.4 MiB</code> Linux ELF). Enable transport crypto explicitly in <code>lin.toml</code>:
+        </p>
+        <div class="subpage-code-block">
+          <div class="code-window compact">
+            <div class="window-head">
+              <div class="window-dots" aria-hidden="true"><i></i><i></i><i></i></div>
+              <span class="window-title">lin.toml</span>
+              <button class="copy-btn" type="button" data-copy="[dependencies]
+smart_http = { pkg = &quot;lin-community/smart-http&quot;, version = &quot;^0.2.5&quot;, features = [&quot;with-tls&quot;, &quot;with-tlcp&quot;] }">
+                <svg class="icon icon-copy" aria-hidden="true"><use href="#i-copy"></use></svg>
+                <svg class="icon icon-tick" aria-hidden="true"><use href="#i-tick"></use></svg>
+                <span>Copy</span>
+              </button>
+            </div>
+            <pre class="code-body"><code>[dependencies]
+# TLS 1.3 / mTLS only: features = ["with-tls"]
+# TLS 1.3 + GM/T 0024-2014 SM2 dual-cert TLCP:
+smart_http = { pkg = "lin-community/smart-http", version = "^0.2.5", features = ["with-tls", "with-tlcp"] }</code></pre>
+          </div>
+        </div>
+        <ul>
+          <li>Call <code>server.WithTls(tlsCfg)</code> for RFC 8446 TLS 1.3 (including optional X25519MLKEM768 hybrid key exchange and fail-closed mTLS exposing the verified client CN via <code>ctx.PeerSubject()</code>).</li>
+          <li>Call <code>server.WithTlcp(tlcpCfg)</code> for GM/T 0024-2014 TLCP 1.1 SM2 signing + encryption dual-certificate HTTPS.</li>
+          <li>For WebSocket or custom framed protocols, combine <code>ValidateWebSocketUpgrade(ctx)</code>, <code>ComputeWebSocketAccept(key)</code>, and <code>WithUpgradeHandler</code> / <code>WrapUpgradedProtocol</code> (preserving any sticky post-upgrade bytes already buffered in the socket).</li>
+        </ul>
+
+        <div class="subpage-callout">
+          <strong>Graceful Shutdown &amp; Drain Behavior</strong>
+          <p>
+            Calling <code>server.Shutdown()</code> sets the atomic draining flag so in-flight responses emit <code>Connection: close</code>, waits for <code>inflight == 0</code> to flush cleanly, and closes all sessions. In the 63-second concurrent stress run, <code>Shutdown()</code> terminated with <code>0</code> active connections and <code>0</code> errors.
+          </p>
+        </div>
+
+        <div class="subpage-nav-cards">
+          <a class="subpage-nav-card" href="../../vs/hyper-fasthttp-undertow/">
+            <span>Architecture Comparison</span>
+            <strong>smart-http vs hyper, fasthttp &amp; Undertow &rarr;</strong>
+          </a>
+          <a class="subpage-nav-card" href="../../">
+            <span>Interactive Simulator</span>
+            <strong>Back to smart-http Home &rarr;</strong>
+          </a>
+        </div>
+      </article>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <img src="../../assets/logo.svg" width="28" height="28" alt="">
+        <div>
+          <strong>smart-http v0.2.5</strong>
+          <span>Pure-Lin HTTP/1.1 Server &middot; Lin Programming Language &middot; Apache-2.0</span>
+        </div>
+      </div>
+      <nav class="footer-links" aria-label="Lin Ecosystem">
+        <a href="https://lin-community.github.io/grove/">Grove</a>
+        <a href="https://lin-community.github.io/arbor/">Arbor</a>
+        <a href="https://lin-community.github.io/acorn/">Acorn</a>
+        <a href="https://github.com/lin-community/smart-socket">smart-socket</a>
+        <a href="https://github.com/lin-community/tls">tls</a>
+        <a href="https://github.com/linlang-dev/lin">linlang-dev/lin</a>
+        <a href="../../">Home</a>
+        <a href="../../llms.txt">llms.txt</a>
+      </nav>
+    </div>
+  </footer>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script src="../../index.js" defer></script>
+</body>
+</html>

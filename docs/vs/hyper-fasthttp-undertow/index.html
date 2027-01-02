@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>smart-http 0.2.5 vs hyper, fasthttp &amp; Undertow · Lin Programming Language</title>
+  <meta name="description" content="Honest technical comparison of smart-http 0.2.5 for the Lin Programming Language against Rust hyper, Go fasthttp/net/http, and Java Undertow: 0-alloc SIMD RFC 9112 smuggling defense, pooled RequestCtx volatile zeroization, 2.4 MiB Linux ELF, opt-in TLS 1.3 &amp; GM/T 0024 SM2 TLCP, and real tradeoffs.">
+  <link rel="canonical" href="https://lin-community.github.io/smart-http/vs/hyper-fasthttp-undertow/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/smart-http/vs/hyper-fasthttp-undertow/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/smart-http/vs/hyper-fasthttp-undertow/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="../../llms.txt">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="smart-http · Lin Programming Language">
+  <meta property="og:title" content="smart-http 0.2.5 vs hyper, fasthttp &amp; Undertow — Honest Protocol Engine Comparison">
+  <meta property="og:description" content="Compare smart-http 0.2.5 (Lin Programming Language) with Rust hyper, Go fasthttp/net/http, and Java Undertow across RFC 9112 hardening, memory hygiene, transport purity, and honest boundaries.">
+  <meta property="og:url" content="https://lin-community.github.io/smart-http/vs/hyper-fasthttp-undertow/">
+  <meta property="og:image" content="https://lin-community.github.io/smart-http/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="smart-http 0.2.5 vs hyper, fasthttp &amp; Undertow · Lin Programming Language">
+  <meta name="twitter:description" content="Architecture, zero-alloc parsing, RFC 9112 smuggling defense, RequestCtx volatile zeroization, opt-in GM TLCP, and honest tradeoffs.">
+  <meta name="twitter:image" content="https://lin-community.github.io/smart-http/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "smart-http 0.2.5 vs Rust hyper, Go fasthttp & Java Undertow",
+    "description": "Honest technical comparison of smart-http 0.2.5 for the Lin Programming Language against hyper, fasthttp, Go net/http, and Undertow.",
+    "url": "https://lin-community.github.io/smart-http/vs/hyper-fasthttp-undertow/",
+    "about": {
+      "@type": "SoftwareSourceCode",
+      "name": "smart-http",
+      "softwareVersion": "0.2.5",
+      "programmingLanguage": "Lin",
+      "license": "https://www.apache.org/licenses/LICENSE-2.0",
+      "codeRepository": "https://github.com/lin-community/smart-http",
+      "url": "https://lin-community.github.io/smart-http/"
+    }
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="../../assets/logo.svg">
+  <link rel="preload" href="../../assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      let theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try {
+        const saved = localStorage.getItem("lin-doc-theme");
+        if (saved === "light" || saved === "dark") theme = saved;
+      } catch {}
+      root.dataset.theme = theme;
+    })();
+  </script>
+  <link rel="stylesheet" href="../../index.css">
+</head>
+<body>
+  <svg hidden aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-sun" viewBox="0 0 24 24"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M5 5l14 14M5 19 19 5"/></symbol>
+  </svg>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="../../">
+        <img class="brand-logo" src="../../assets/logo.svg" width="30" height="30" alt="">
+        <span class="brand-word">smart-http</span>
+        <span class="brand-ver">v0.2.5</span>
+      </a>
+      <nav class="main-nav" id="mainNav" aria-label="Primary">
+        <a href="../../">Home</a>
+        <a href="../../zh/">中文</a>
+        <a href="../../guides/keepalive-and-smuggling-defense/">Keep-Alive &amp; Smuggling Guide</a>
+        <a href="../../llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="Toggle theme">
+          <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
+          <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
+        </button>
+        <button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Toggle menu" aria-expanded="false" aria-controls="mainNav">
+          <svg class="icon icon-menu" aria-hidden="true"><use href="#i-menu"></use></svg>
+          <svg class="icon icon-close" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="subpage-main">
+    <div class="container">
+      <article class="subpage-article">
+        <div class="subpage-crumb">
+          <a href="../../">smart-http</a>
+          <span>/</span>
+          <span>Comparison</span>
+        </div>
+
+        <h1>smart-http 0.2.5 vs hyper, fasthttp &amp; Undertow</h1>
+        <p class="subpage-lead">
+          <strong>smart-http 0.2.5</strong> is the foundational HTTP/1.1 protocol engine for the <strong>Lin Programming Language</strong>.
+          Rather than chasing benchmark tricks by relaxing HTTP compliance, <code>smart-http</code> pairs single-fiber direct-write I/O on <code>smart-socket 0.2.6+</code> with four non-negotiable security &amp; memory gates — and leaves HTTP/3 and edge routing to dedicated crates (<code>quic</code>, <code>edge</code>).
+        </p>
+
+        <h2>Architectural Matrix</h2>
+        <div class="subpage-table-wrap">
+          <table class="subpage-table">
+            <thead>
+              <tr>
+                <th>Dimension</th>
+                <th>smart-http 0.2.5 (Lin Lang)</th>
+                <th>hyper (Rust)</th>
+                <th>fasthttp (Go)</th>
+                <th>Undertow (Java / JVM)</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Execution &amp; I/O Model</strong></td>
+                <td>Single-fiber per connection direct-write on <code>smart-socket</code> (<code>epoll</code>/<code>kqueue</code>), 64-shard atomic counters, Sans-IO core</td>
+                <td>Async state machines on Tokio work-stealing runtime</td>
+                <td>Goroutine worker pool + pooled <code>RequestCtx</code></td>
+                <td>XNIO non-blocking event loop + worker thread pool on JVM</td>
+              </tr>
+              <tr>
+                <td><strong>RFC 9112 Smuggling Defense</strong></td>
+                <td>Built-in Gate 1: 128-bit SIMD CRLF/NUL scan, rejects TE+CL, all duplicate CL, bare CR/LF, obs-fold, pre-delimiter slowloris caps, and framing trailers</td>
+                <td>Strict HTTP/1.1 &amp; HTTP/2 parser via <code>httparse</code> / <code>h2</code></td>
+                <td>Known historical caveats around non-standard parsing &amp; buffer reuse unless hardened carefully</td>
+                <td>Strict servlet/HTTP parser on JVM; higher heap/GC overhead</td>
+              </tr>
+              <tr>
+                <td><strong>Pooled Context Hygiene</strong></td>
+                <td>Gate 3: slot overwrite + aligned <code>VolatileWrite</code> zeroization of sensitive headers &amp; bodies (<code>401.6 ns</code>, <code>0 B/op</code>; <code>67.17 MiB</code> zeroized in 63s stress)</td>
+                <td>Per-request owned allocations (no shared mutable ctx pool by default)</td>
+                <td>Reuses <code>RequestCtx</code> slices aggressively; caller must copy references out and no volatile zeroization by default</td>
+                <td>Pooled XNIO byte buffers + GC-managed <code>HttpServerExchange</code></td>
+              </tr>
+              <tr>
+                <td><strong>Transport &amp; Crypto Footprint</strong></td>
+                <td><code>default = []</code> plaintext (<code>2.4 MiB</code> Linux ELF / <code>6.0 MiB</code> macOS); opt-in <code>with-tls</code> (TLS 1.3 + mTLS) &amp; <code>with-tlcp</code> (GM/T 0024 SM2 dual-cert)</td>
+                <td>Modular crates (<code>rustls</code> or OpenSSL); no built-in GM/T 0024 TLCP</td>
+                <td>Go <code>crypto/tls</code> (Go 1.26.3 Linux binary reference: <code>7.5 MiB</code>); no native GM/T 0024 TLCP</td>
+                <td>JSSE / OpenSSL via JRE (~100+ MiB runtime footprint); third-party provider for GM</td>
+              </tr>
+              <tr>
+                <td><strong>Built-In Router &amp; Zero-Copy</strong></td>
+                <td>Per-method <code>RadixRouter</code> + frozen <code>@NoGC ByteTree[I64]</code> (<code>104.9 ns</code>, <code>0 B/op</code>), vectored writes (&ge;4 KiB), <code>SendFile</code>, <code>SharedBytes</code></td>
+                <td>Transport-only; routing provided by <code>axum</code> / <code>tower</code></td>
+                <td>Transport-only; routing via third-party router</td>
+                <td>Built-in path/prefix handlers + NIO file transfer</td>
+              </tr>
+              <tr>
+                <td><strong>Protocol Coverage</strong></td>
+                <td>HTTP/1.0, HTTP/1.1, RFC 6455 WebSocket upgrade (<code>SwitchableProtocol</code>), raw <code>Session.Hijack()</code></td>
+                <td>HTTP/1.1 + HTTP/2 (plus external <code>h3</code> crate)</td>
+                <td>HTTP/1.1 only (no built-in HTTP/2 or HTTP/3)</td>
+                <td>HTTP/1.1, HTTP/2, AJP, WebSocket</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h2>Measured Comparison Against Go <code>net/http</code> (Same Hardware)</h2>
+        <p>
+          In the repository we only publish head-to-head numbers measured on the exact same machine and loopback harness rather than extrapolating across unrelated third-party benchmarks. Against Go <code>net/http</code> on identical hardware (0 errors / 0 reconnects):
+        </p>
+        <ul>
+          <li><strong>Docker ARM64 Linux <code>epoll</code> (vs Go <code>1.26.3</code>)</strong>: <code>smart-http</code> delivers <code>522.8k RPS</code> at <code>c=16</code> (<code>4.12&times;</code> Go, p99 <code>138 &mu;s</code> vs <code>3,324 &mu;s</code>), <code>600.5k RPS</code> at <code>c=128</code> (<code>4.61&times;</code> Go, <code>10.7 MiB</code> RSS), <code>634.5k RPS</code> at <code>c=512</code> (<code>1.54&times;</code> Go), and <code>3,283,235.8 RPS</code> on <code>p=16</code> pipelining (<code>8.3 MiB</code> peak <code>VmHWM</code>). Stripped Linux ELF is <code>2.4 MiB</code> vs Go's <code>7.5 MiB</code>.</li>
+          <li><strong>Apple M6 macOS arm64 (vs Go <code>1.27.5</code>)</strong>: <code>smart-http</code> leads across every rung from <code>c=1</code> (<code>54.1k RPS</code>, <code>1.29&times;</code>, <code>4.8 MiB</code> RSS) through <code>c=1024</code> (<code>187.7k RPS</code>, <code>1.06&times;</code>), peaking at <code>2,457,873.6 RPS</code> on <code>p=16</code> (<code>6.07&times;</code> Go <code>net/http</code>).</li>
+          <li><strong><code>smart-http 0.2.5</code> 63-second concurrent stress + fault injection</strong>: <code>2,515,814</code> requests at <code>39,862 req/s</code> (<code>p50 79 &mu;s</code>, <code>19.78 MiB</code> peak RSS) with <code>513/513</code> injected smuggling &amp; limit faults cleanly blocked and <code>0</code> leaked connections.</li>
+        </ul>
+
+        <div class="subpage-callout">
+          <strong>Honest Tradeoffs — When NOT to Choose smart-http Alone</strong>
+          <p>
+            If your service requires native HTTP/2 multiplexing or HTTP/3 QUIC termination directly in the library, pair <code>smart-http</code> with <code>quic</code> or deploy <code>edge</code> in front of it. If your team is already standardized on Rust/Tokio or JVM/Servlet ecosystems, <code>hyper</code> and <code>Undertow</code> offer mature language-native ecosystems. Choose <code>smart-http</code> when building Lin Programming Language services, gateways (<code>edge</code>), or web frameworks (<code>arbor</code>) that need a lean, zero-alloc, smuggling-hardened HTTP/1.1 core with optional pure-Lin TLS 1.3 and GM/T 0024 TLCP.
+          </p>
+        </div>
+
+        <div class="subpage-nav-cards">
+          <a class="subpage-nav-card" href="../../guides/keepalive-and-smuggling-defense/">
+            <span>Next Guide</span>
+            <strong>Keep-Alive, Pipelining &amp; RFC 9112 Smuggling Defense &rarr;</strong>
+          </a>
+          <a class="subpage-nav-card" href="../../">
+            <span>Interactive Proof</span>
+            <strong>Try the HTTP/1.1 Protocol Simulator &rarr;</strong>
+          </a>
+        </div>
+      </article>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <img src="../../assets/logo.svg" width="28" height="28" alt="">
+        <div>
+          <strong>smart-http v0.2.5</strong>
+          <span>Pure-Lin HTTP/1.1 Server &middot; Lin Programming Language &middot; Apache-2.0</span>
+        </div>
+      </div>
+      <nav class="footer-links" aria-label="Lin Ecosystem">
+        <a href="https://lin-community.github.io/grove/">Grove</a>
+        <a href="https://lin-community.github.io/arbor/">Arbor</a>
+        <a href="https://lin-community.github.io/acorn/">Acorn</a>
+        <a href="https://github.com/lin-community/smart-socket">smart-socket</a>
+        <a href="https://github.com/lin-community/tls">tls</a>
+        <a href="https://github.com/linlang-dev/lin">linlang-dev/lin</a>
+        <a href="../../">Home</a>
+        <a href="../../llms.txt">llms.txt</a>
+      </nav>
+    </div>
+  </footer>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script src="../../index.js" defer></script>
+</body>
+</html>

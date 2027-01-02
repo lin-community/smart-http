@@ -1,0 +1,781 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>smart-http 0.2.5 · Pure-Lin HTTP/1.1 Server for Lin Programming Language</title>
+  <meta name="description" content="smart-http 0.2.5 for the Lin Programming Language (Lin Lang): pure-Lin HTTP/1.1 server built on smart-socket directWrite, 128-bit SIMD RFC 9112 smuggling defense (1.2 µs, 0 allocs), frozen ByteTree routing (104.9 ns), pooled RequestCtx volatile zeroization, 3.28M RPS Linux epoll pipelined peak, and opt-in TLS 1.3/mTLS &amp; GM/T 0024 SM2 TLCP.">
+  <link rel="canonical" href="https://lin-community.github.io/smart-http/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/smart-http/">
+  <link rel="alternate" hreflang="zh-CN" href="https://lin-community.github.io/smart-http/zh/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/smart-http/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="llms.txt">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="smart-http · Lin Programming Language">
+  <meta property="og:title" content="smart-http 0.2.5 · Pure-Lin HTTP/1.1 Server for Lin Lang">
+  <meta property="og:description" content="3.28M RPS Linux epoll pipelined peak, 1.2 µs 0-alloc SIMD RFC 9112 parser, 104.9 ns ByteTree static routing, pooled RequestCtx volatile zeroization, and opt-in TLS 1.3/mTLS + GM TLCP.">
+  <meta property="og:url" content="https://lin-community.github.io/smart-http/">
+  <meta property="og:image" content="https://lin-community.github.io/smart-http/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:locale" content="en_US">
+  <meta property="og:locale:alternate" content="zh_CN">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="smart-http 0.2.5 · Pure-Lin HTTP/1.1 Server for Lin Programming Language">
+  <meta name="twitter:description" content="Pure-Lin HTTP/1.1 protocol engine on smart-socket: 3.28M RPS epoll peak, 0-alloc RFC 9112 smuggling defense, 2.4 MiB Linux ELF, opt-in TLS 1.3/mTLS &amp; GM/T 0024 SM2 TLCP.">
+  <meta name="twitter:image" content="https://lin-community.github.io/smart-http/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareSourceCode",
+    "name": "smart-http",
+    "alternateName": "smart-http for Lin Programming Language",
+    "programmingLanguage": "Lin",
+    "license": "https://www.apache.org/licenses/LICENSE-2.0",
+    "softwareVersion": "0.2.5",
+    "codeRepository": "https://github.com/lin-community/smart-http",
+    "url": "https://lin-community.github.io/smart-http/",
+    "description": "Pure-Lin high-performance HTTP/1.1 server built directly on smart-socket, tls 1.3/mTLS, and optional GM/T 0024 TLCP dual-certificate transport, featuring strict RFC 9112 request-smuggling defense, bounded streaming bodies, zero-leak pooled RequestCtx isolation, zero-alloc radix routing, SwitchableProtocol upgrades, and coalesced pipelined batching."
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="assets/logo.svg">
+  <link rel="preload" href="assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      const params = new URLSearchParams(location.search);
+      const qTheme = params.get("theme");
+      let theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try {
+        const saved = localStorage.getItem("lin-doc-theme");
+        if (saved === "light" || saved === "dark") theme = saved;
+      } catch {}
+      if (qTheme === "light" || qTheme === "dark") theme = qTheme;
+      root.dataset.theme = theme;
+    })();
+  </script>
+  <link rel="stylesheet" href="index.css">
+</head>
+<body>
+  <svg hidden aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-copy" viewBox="0 0 24 24"><path d="M9 10a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H10a1 1 0 0 1-1-1ZM5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></symbol>
+    <symbol id="i-tick" viewBox="0 0 24 24"><path d="m4 12 5 5 11-11"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M5 5l14 14M5 19 19 5"/></symbol>
+    <symbol id="i-lang" viewBox="0 0 24 24"><path d="M3 5h11M8 3v2m4 0C11 10 8 13 3 15m2-7c1 2.5 4 5 6.5 6M12 21l4.5-11 4.5 11m-7-4h5"/></symbol>
+    <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 2 3 14h7l-1 8 10-12h-7Z"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="m12 3 9 4v5q0 6-9 10-9-4-9-10V7Zm-4 9 3 3 5-6"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5Zm-9 9 9 5 9-5m-18 4 9 5 9-5"/></symbol>
+    <symbol id="i-activity" viewBox="0 0 24 24"><path d="M3 12h4l3-7 4 14 3-7h4"/></symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 6h4m4 0h8M4 12h10m4 0h2M4 18h2m4 0h10"/><circle cx="10" cy="6" r="2"/><circle cx="16" cy="12" r="2"/><circle cx="8" cy="18" r="2"/></symbol>
+    <symbol id="i-book" viewBox="0 0 24 24"><path d="M12 6C10 4.5 6 4 2 5v14c4-1 8-.5 10 1 2-1.5 6-2 10-1V5c-4-1-8-.5-10 1Zm0 0v14"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></symbol>
+  </svg>
+
+  <a class="skip" href="#simulator">Skip to simulator</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top">
+        <img class="brand-logo" src="assets/logo.svg" width="30" height="30" alt="">
+        <span class="brand-word">smart-http</span>
+        <span class="brand-ver">v0.2.5</span>
+      </a>
+      <nav class="main-nav" id="mainNav" aria-label="Primary">
+        <a href="#simulator">Protocol Simulator</a>
+        <a href="#gates">4 Hard Gates</a>
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="vs/hyper-fasthttp-undertow/">vs hyper / fasthttp / Undertow</a>
+        <a href="guides/keepalive-and-smuggling-defense/">Keep-Alive &amp; Smuggling Guide</a>
+        <a href="llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <a class="lang-btn" href="zh/" aria-label="Switch to Chinese">
+          <svg class="icon" aria-hidden="true"><use href="#i-lang"></use></svg>
+          <span>中文</span>
+        </a>
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="Toggle theme">
+          <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
+          <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
+        </button>
+        <a class="icon-btn github-btn" href="https://github.com/lin-community/smart-http" target="_blank" rel="noopener noreferrer" aria-label="GitHub repository" title="GitHub">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"/>
+          </svg>
+        </a>
+        <button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Toggle menu" aria-expanded="false" aria-controls="mainNav">
+          <svg class="icon icon-menu" aria-hidden="true"><use href="#i-menu"></use></svg>
+          <svg class="icon icon-close" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- HERO -->
+    <section class="hero" aria-labelledby="heroTitle">
+      <div class="hero-backdrop" aria-hidden="true">
+        <div class="hero-grid"></div>
+        <div class="hero-aura"></div>
+        <div class="hero-rail"></div>
+      </div>
+
+      <div class="container hero-inner">
+        <div class="hero-copy">
+          <div class="badge-row">
+            <span class="pill pill-pure">
+              <span class="pulse-dot" aria-hidden="true"></span>
+              <span>v0.2.5 &middot; Pure-Lin HTTP/1.1 Protocol Engine</span>
+            </span>
+            <span class="pill">Lin &ge; 0.22.0 &middot; default = [] &middot; Apache-2.0</span>
+          </div>
+
+          <h1 id="heroTitle">Zero-alloc HTTP/1.1 server for the Lin Programming Language.</h1>
+
+          <p class="hero-lead">
+            Built directly on <code>smart-socket 0.2.6+</code> fiber-local <code>directWrite</code>, 64-shard atomic counters, and frozen <code>@NoGC ByteTree</code> with zero rewritten TCP/TLS framing. Combines strict 128-bit SIMD RFC 9112 smuggling defense, bounded O(chunk) streaming, volatile-zeroized <code>RequestCtx</code> pools, and opt-in TLS 1.3/mTLS or GM/T 0024 SM2 TLCP — powering <code>arbor</code> and <code>edge</code>.
+          </p>
+
+          <div class="hero-actions">
+            <a class="btn primary" href="#simulator">
+              <svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg>
+              <span>Test Smuggling Defense</span>
+            </a>
+            <a class="btn secondary-lg" href="guides/keepalive-and-smuggling-defense/">
+              <svg class="icon" aria-hidden="true"><use href="#i-book"></use></svg>
+              <span>Protocol Tuning Guide</span>
+            </a>
+            <button class="cmd-chip" type="button" data-copy="lin add lin-community/smart-http" aria-label="Copy install command">
+              <span class="prompt">$</span>
+              <code>lin add lin-community/smart-http</code>
+              <span class="cmd-copy-state" aria-hidden="true">
+                <svg class="icon icon-copy"><use href="#i-copy"></use></svg>
+                <svg class="icon icon-tick"><use href="#i-tick"></use></svg>
+              </span>
+            </button>
+          </div>
+
+          <div class="kpi-strip" aria-label="Verified smart-http metrics">
+            <div class="kpi-pill">
+              <strong class="kpi-num kpi-cyan">3.28M RPS</strong>
+              <span class="kpi-label">Linux epoll p=16 &middot; 8.3 MiB</span>
+            </div>
+            <div class="kpi-pill">
+              <strong class="kpi-num kpi-teal">1.2 &mu;s</strong>
+              <span class="kpi-label">ParseRequestHead &middot; 0 allocs</span>
+            </div>
+            <div class="kpi-pill">
+              <strong class="kpi-num kpi-deep">104.9 ns</strong>
+              <span class="kpi-label">ByteTree static route &middot; 0 B</span>
+            </div>
+            <div class="kpi-pill">
+              <strong class="kpi-num kpi-amber">513 / 513</strong>
+              <span class="kpi-label">Faults blocked &middot; 0 leaks</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="hero-preview">
+          <div class="code-window">
+            <div class="window-head">
+              <div class="window-dots" aria-hidden="true"><i></i><i></i><i></i></div>
+              <div class="window-tabs" id="heroTabs" role="tablist" aria-label="Code examples">
+                <button type="button" class="win-tab active" role="tab" aria-selected="true" data-hero-tab="quickstart">Quick Start</button>
+                <button type="button" class="win-tab" role="tab" aria-selected="false" data-hero-tab="tls">TLS 1.3 / mTLS</button>
+                <button type="button" class="win-tab" role="tab" aria-selected="false" data-hero-tab="tlcp">GM TLCP</button>
+                <button type="button" class="win-tab" role="tab" aria-selected="false" data-hero-tab="stream">Streaming</button>
+              </div>
+              <button class="copy-btn" id="heroCopyBtn" type="button">
+                <svg class="icon icon-copy" aria-hidden="true"><use href="#i-copy"></use></svg>
+                <svg class="icon icon-tick" aria-hidden="true"><use href="#i-tick"></use></svg>
+                <span>Copy</span>
+              </button>
+            </div>
+            <pre class="code-body" id="heroCode" tabindex="0"><code>import smart_http
+
+pub fun Main() {
+	var router = smart_http.RadixRouter.New()
+	_ = router.Get("/ping", (var ctx) =&gt; ctx.Text(200, "pong"))
+	_ = router.Get("/users/:id", (var ctx) =&gt; {
+		ctx.Json(200, "{\"id\":\"" + (ctx.Param("id") ?? "") + "\"}")
+	})
+
+	var server = smart_http.SmartHttpServer.FromRouter(
+		smart_http.HttpServerConfig.Default(), router,
+	)
+	_ = server.Listen("127.0.0.1", 8080u16)
+	_ = server.Serve()
+}</code></pre>
+            <div class="window-foot">
+              <span class="foot-tag" id="heroFootTag">Plaintext HTTP/1.1 &middot; 6.0 MiB macOS / 2.4 MiB Linux ELF</span>
+              <a class="foot-link" href="guides/keepalive-and-smuggling-defense/">
+                <span>4 Hard Gates</span>
+                <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg>
+              </a>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- INTERACTIVE PROTOCOL PROOF BLOCK -->
+    <section class="section alternate" id="simulator" aria-labelledby="simTitle">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="eyebrow">Interactive Protocol Proof</span>
+            <h2 id="simTitle">HTTP/1.1 Keep-Alive, Smuggling Defense &amp; Request Budget Simulator</h2>
+            <p class="section-sub">
+              Inspect how <code>ParseRequestHead</code> and <code>HttpLimits</code> in <code>smart-http 0.2.5</code> evaluate benign keep-alive, chunked, and adversarial smuggling payloads — plus generate a copy-ready <code>lin.toml</code> and <code>HttpServerConfig</code> budget.
+            </p>
+          </div>
+        </div>
+
+        <div class="sim-layout">
+          <div class="sim-controls">
+            <div class="control-block">
+              <div class="group-label">1. Select Wire Request Scenario (Benign vs Smuggling / Limit Probes)</div>
+              <div class="preset-grid">
+                <button type="button" class="preset-card" data-scenario="ping">
+                  <div class="preset-top"><strong>GET /ping Keep-Alive</strong><span class="preset-tag">200 OK</span></div>
+                  <p>p=1 zero-delay flush &amp; p=16 coalesced batch on ByteTree.</p>
+                </button>
+                <button type="button" class="preset-card" data-scenario="post_cl">
+                  <div class="preset-top"><strong>POST + Auth Header</strong><span class="preset-tag">Zeroize</span></div>
+                  <p>Single Content-Length + volatile zeroization of Authorization.</p>
+                </button>
+                <button type="button" class="preset-card" data-scenario="chunked">
+                  <div class="preset-top"><strong>Chunked Upload</strong><span class="preset-tag">O(chunk)</span></div>
+                  <p>Incremental BodyDecoder + strict trailer validation.</p>
+                </button>
+                <button type="button" class="preset-card attack active" data-scenario="te_cl">
+                  <div class="preset-top"><strong>TE + CL Smuggling</strong><span class="preset-tag bad">400 Block</span></div>
+                  <p>Conflicting Transfer-Encoding and Content-Length headers.</p>
+                </button>
+                <button type="button" class="preset-card attack" data-scenario="dup_cl">
+                  <div class="preset-top"><strong>Duplicate CL</strong><span class="preset-tag bad">400 Block</span></div>
+                  <p>Multiple Content-Length headers rejected fail-closed.</p>
+                </button>
+                <button type="button" class="preset-card attack" data-scenario="hdr_431">
+                  <div class="preset-top"><strong>Oversized Headers</strong><span class="preset-tag bad">431 Cap</span></div>
+                  <p>72,000 B header block triggers pre-delimiter slowloris guard.</p>
+                </button>
+                <button type="button" class="preset-card attack" data-scenario="body_413">
+                  <div class="preset-top"><strong>Oversized Payload</strong><span class="preset-tag bad">413 Cap</span></div>
+                  <p>16 MiB Content-Length vs configurable maxBodyBytes.</p>
+                </button>
+                <button type="button" class="preset-card attack" data-scenario="crlf">
+                  <div class="preset-top"><strong>CRLF / Bare LF</strong><span class="preset-tag bad">400 Block</span></div>
+                  <p>Bare LF header injection caught by SIMD U8x16 scanner.</p>
+                </button>
+              </div>
+            </div>
+
+            <div class="control-block">
+              <div class="group-label">2. Tune HttpLimits &amp; Feature Profile</div>
+              <div class="budget-grid">
+                <div class="budget-field">
+                  <label for="selMaxHeader">maxHeaderBytes</label>
+                  <select id="selMaxHeader">
+                    <option value="16384">16 KiB (strict)</option>
+                    <option value="65536" selected>64 KiB (default)</option>
+                    <option value="131072">128 KiB (large)</option>
+                  </select>
+                </div>
+                <div class="budget-field">
+                  <label for="selMaxBody">maxBodyBytes</label>
+                  <select id="selMaxBody">
+                    <option value="1048576">1 MiB (API)</option>
+                    <option value="10485760" selected>10 MiB (default)</option>
+                    <option value="33554432">32 MiB (stream)</option>
+                  </select>
+                </div>
+                <div class="budget-field">
+                  <label for="selMaxKa">maxKeepAliveRequests</label>
+                  <select id="selMaxKa">
+                    <option value="0" selected>0 (unlimited)</option>
+                    <option value="1000">1,000 req/conn</option>
+                    <option value="10000">10,000 req/conn</option>
+                  </select>
+                </div>
+              </div>
+              <div class="profile-row" role="group" aria-label="Transport feature profile">
+                <button type="button" class="profile-btn active" data-profile="plain">default = [] (Plaintext)</button>
+                <button type="button" class="profile-btn" data-profile="tls">features = ["with-tls"]</button>
+                <button type="button" class="profile-btn" data-profile="tlcp">["with-tls", "with-tlcp"]</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="sim-output">
+            <div class="code-window compact">
+              <div class="window-head">
+                <div class="window-dots" aria-hidden="true"><i></i><i></i><i></i></div>
+                <span class="window-title">Wire HTTP/1.1 Frame</span>
+              </div>
+              <pre class="code-body"><code id="simWire"></code></pre>
+            </div>
+
+            <div class="verdict-card" aria-live="polite">
+              <div class="verdict-head">
+                <span class="verdict-badge block" id="simBadge">BLOCKED &middot; 400 Bad Request</span>
+                <span class="verdict-meta" id="simMeta"></span>
+              </div>
+              <div class="verdict-grid">
+                <div class="verdict-cell">
+                  <span>Parser Verdict / Framing</span>
+                  <code id="simKind"></code>
+                </div>
+                <div class="verdict-cell">
+                  <span>Connection &amp; Flush Policy</span>
+                  <code id="simConn"></code>
+                </div>
+                <div class="verdict-cell" style="grid-column: 1 / -1;">
+                  <span>RequestCtx Reuse &amp; ZeroizeBytes Hygiene</span>
+                  <code id="simCtx"></code>
+                </div>
+              </div>
+              <p class="verdict-explain" id="simExplain"></p>
+            </div>
+
+            <div class="code-window compact">
+              <div class="window-head">
+                <div class="window-dots" aria-hidden="true"><i></i><i></i><i></i></div>
+                <span class="window-title">lin.toml &amp; HttpServerConfig</span>
+                <button class="copy-btn" id="simCopyBtn" type="button">
+                  <svg class="icon icon-copy" aria-hidden="true"><use href="#i-copy"></use></svg>
+                  <svg class="icon icon-tick" aria-hidden="true"><use href="#i-tick"></use></svg>
+                  <span>Copy</span>
+                </button>
+              </div>
+              <pre class="code-body"><code id="simSnippet"></code></pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- PROTOCOL PIPELINE & 4 HARD GATES -->
+    <section class="section" id="gates" aria-labelledby="gatesTitle">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="eyebrow">Sans-IO Core + Single-Fiber Direct-Write</span>
+            <h2 id="gatesTitle">Protocol State Machine &amp; Four Mandatory Hard Gates</h2>
+            <p class="section-sub">
+              The Sans-IO protocol core compiles with zero warnings on native macOS/Linux/Windows and <code>wasm32-wasi</code>. Network transport lives strictly under <code>@file:When(BuildTarget.HAS_NET)</code> on top of <code>smart-socket</code>.
+            </p>
+          </div>
+        </div>
+
+        <div class="pipeline-strip" aria-label="HTTP/1.1 connection pipeline">
+          <div class="pipe-step">
+            <span class="pipe-num">STAGE 1</span>
+            <h3>smart-socket DirectWrite</h3>
+            <p>Single-fiber per connection, lock-free <code>WithSessionFactory</code>, 64-shard <code>MonitorCounters</code>, optional TLS 1.3 or GM TLCP.</p>
+          </div>
+          <div class="pipe-step">
+            <span class="pipe-num">GATE 1</span>
+            <h3>SIMD RFC 9112 Parser</h3>
+            <p>128-bit <code>U8x16</code> CRLF/NUL scan + 256-byte const LUT + span-backed headers (<code>1.2 &mu;s</code>, <code>0 B/op</code>).</p>
+          </div>
+          <div class="pipe-step">
+            <span class="pipe-num">GATE 2</span>
+            <h3>Bounded BodyDecoder</h3>
+            <p>O(chunk) <code>StreamBodyHandlerFn</code>, mid-stream <code>413</code> abort, and bounded unread drain (<code>&lt;= 64 KiB</code>).</p>
+          </div>
+          <div class="pipe-step">
+            <span class="pipe-num">ROUTER</span>
+            <h3>ByteTree + RadixTree</h3>
+            <p>Frozen <code>@NoGC ByteTree[I64]</code> static lookup in <code>104.9 ns</code> with <code>:param</code>, <code>*wildcard</code> &amp; RFC 9110 <code>405 Allow</code>.</p>
+          </div>
+          <div class="pipe-step">
+            <span class="pipe-num">GATE 3 &amp; 4</span>
+            <h3>Zeroize &amp; Coalesced Flush</h3>
+            <p><code>VolatileWrite</code> clears sensitive buffers before pool reuse; <code>ShouldFlushNow</code> delivers zero-delay <code>p=1</code> and <code>p=16</code> batching.</p>
+          </div>
+        </div>
+
+        <div class="cards-grid">
+          <article class="cap-card">
+            <div class="cap-top">
+              <span class="icon-badge"><svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg></span>
+              <span class="cap-metric">1.2 &mu;s &middot; 0 allocs</span>
+            </div>
+            <h3>Gate 1: Strict RFC 9112 Anti-Smuggling</h3>
+            <p>Rejects conflicting <code>Content-Length</code> + <code>Transfer-Encoding</code>, all duplicate or comma-separated <code>Content-Length</code>, bare CR/LF, obs-fold, whitespace before <code>:</code>, NUL/control bytes, bad HTTP versions (<code>505</code>/<code>400</code>), forbidden framing trailers, and outbound CRLF response splitting.</p>
+            <div class="cap-foot"><span>parser.lin / parser_lex.lin</span><span>400 / 413 / 414 / 431</span></div>
+          </article>
+
+          <article class="cap-card">
+            <div class="cap-top">
+              <span class="icon-badge teal"><svg class="icon" aria-hidden="true"><use href="#i-layers"></use></svg></span>
+              <span class="cap-metric">O(chunk) RAM</span>
+            </div>
+            <h3>Gate 2: Bounded Streaming &amp; Safe Drain</h3>
+            <p><code>BodyDecoder</code> + <code>StreamBodyHandlerFn</code> deliver <code>Content-Length</code> and chunked slices directly from the wire buffer. Unread bodies within <code>maxDrainBytes</code> (64 KiB) drain safely; oversized unread bodies force <code>Connection: close</code> so keep-alive never desyncs.</p>
+            <div class="cap-foot"><span>body.lin / server_decode.lin</span><span>maxBodyBytes &amp; maxDrainBytes</span></div>
+          </article>
+
+          <article class="cap-card">
+            <div class="cap-top">
+              <span class="icon-badge amber"><svg class="icon" aria-hidden="true"><use href="#i-lock"></use></svg></span>
+              <span class="cap-metric">67.17 MiB zeroized</span>
+            </div>
+            <h3>Gate 3: Pooled RequestCtx Zero-Leak</h3>
+            <p><code>RequestCtx.Reset()</code> overwrites every materialized slice slot and runs aligned <code>core.mem.VolatileWrite</code> zeroization across body, response, and sensitive headers (<code>Authorization</code>, <code>Cookie</code>, <code>X-Api-Key</code>, <code>X-Auth-Token</code>), while releasing oversized backing arrays.</p>
+            <div class="cap-foot"><span>ctx_pool.lin / http_types.lin</span><span>401.6 ns &middot; 0 B/op</span></div>
+          </article>
+
+          <article class="cap-card">
+            <div class="cap-top">
+              <span class="icon-badge"><svg class="icon" aria-hidden="true"><use href="#i-bolt"></use></svg></span>
+              <span class="cap-metric">104.9 ns &middot; 0 B</span>
+            </div>
+            <h3>Gate 4: ByteTree Routing &amp; Zero-Copy I/O</h3>
+            <p>Per-method <code>RadixRouter</code> with frozen <code>@NoGC ByteTree[I64]</code> static lookup, vectored writes for bodies <code>&gt;= 4 KiB</code>, kernel zero-copy <code>ctx.SendFile</code> / <code>SendFileRange</code> (with 32 KiB chunked TLS/TLCP/WASI fallback), and pre-encoded <code>SharedBytes</code> fast path.</p>
+            <div class="cap-foot"><span>router.lin / sendfile.lin</span><span>WriteAllVectored + SendFile</span></div>
+          </article>
+
+          <article class="cap-card">
+            <div class="cap-top">
+              <span class="icon-badge teal"><svg class="icon" aria-hidden="true"><use href="#i-lock"></use></svg></span>
+              <span class="cap-metric">default = []</span>
+            </div>
+            <h3>Lean Plaintext + Opt-In TLS 1.3 &amp; GM TLCP</h3>
+            <p>Plaintext builds pull zero crypto crates (<code>2.4 MiB</code> Linux ELF / <code>6.0 MiB</code> macOS). Enable <code>with-tls</code> for RFC 8446 TLS 1.3, X25519MLKEM768 hybrid, and fail-closed mTLS (<code>ctx.PeerSubject()</code>), or <code>with-tlcp</code> for GM/T 0024-2014 SM2 dual-cert HTTPS.</p>
+            <div class="cap-foot"><span>transport_tls.lin / transport_tlcp.lin</span><span>Zero rewritten TLS framing</span></div>
+          </article>
+
+          <article class="cap-card">
+            <div class="cap-top">
+              <span class="icon-badge amber"><svg class="icon" aria-hidden="true"><use href="#i-activity"></use></svg></span>
+              <span class="cap-metric">RFC 6455 + Hijack</span>
+            </div>
+            <h3>SwitchableProtocol Upgrades &amp; Adapters</h3>
+            <p>Hot-upgrade HTTP/1.1 connections via <code>SwitchableProtocol</code> (built-in RFC 6455 <code>ValidateWebSocketUpgrade</code> + pure-Lin SHA-1 <code>ComputeWebSocketAccept</code> preserving sticky packets) or raw <code>Session.Hijack()</code>. Exposes <code>HttpHandler</code> and <code>HttpServerAdapter</code> traits.</p>
+            <div class="cap-foot"><span>websocket.lin / adapter.lin</span><span>Powers arbor &amp; edge</span></div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- VERIFIED BENCHMARKS & STRESS REPORT -->
+    <section class="section alternate" id="benchmarks" aria-labelledby="benchTitle">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="eyebrow">100% Traceable Benchmarks</span>
+            <h2 id="benchTitle">Verified Throughput, Latency &amp; 63-Second Stress Results</h2>
+            <p class="section-sub">
+              Every figure below is taken verbatim from <code>smart-http</code> benchmark reports and the <code>0.2.5</code> timed concurrent stress &amp; fault-injection run (0 errors, 0 reconnects, 0 leaks).
+            </p>
+          </div>
+        </div>
+
+        <div class="bench-kpis">
+          <div class="bench-kpi">
+            <code>Linux epoll p=16</code>
+            <strong>3,283,235 RPS</strong>
+            <span>p50 257 &mu;s &middot; VmHWM 8.3 MiB &middot; 2.4 MiB ELF</span>
+          </div>
+          <div class="bench-kpi">
+            <code>macOS arm64 p=16</code>
+            <strong>2,457,873 RPS</strong>
+            <span>6.07&times; Go 1.27.5 net/http &middot; RSS 9.1 MiB</span>
+          </div>
+          <div class="bench-kpi">
+            <code>63s Concurrent Stress</code>
+            <strong>2,515,814 reqs</strong>
+            <span>39,862 req/s &middot; p50 79 &mu;s &middot; 19.78 MiB RSS</span>
+          </div>
+          <div class="bench-kpi">
+            <code>Fault Injection (0.2.5)</code>
+            <strong>513 / 513</strong>
+            <span>100% blocked &middot; 67.17 MiB zeroized &middot; 0 leaks</span>
+          </div>
+        </div>
+
+        <div class="bench-tabs" id="benchTabs" role="tablist" aria-label="Benchmark suites">
+          <button type="button" class="bench-tab active" role="tab" aria-selected="true" data-bench-tab="linux">Linux epoll vs Go 1.26.3</button>
+          <button type="button" class="bench-tab" role="tab" aria-selected="false" data-bench-tab="macos">macOS arm64 vs Go 1.27.5</button>
+          <button type="button" class="bench-tab" role="tab" aria-selected="false" data-bench-tab="micro">0.2.5 Sans-IO Micro-Bench &amp; Stress</button>
+        </div>
+
+        <div data-bench-panel="linux">
+          <div class="table-wrap">
+            <table class="bench-table">
+              <thead>
+                <tr>
+                  <th>Concurrency (GET /ping)</th>
+                  <th class="num">Go 1.26.3 net/http</th>
+                  <th class="num">smart-http Default</th>
+                  <th class="num">smart-http 256MB Cap</th>
+                  <th class="num">Best / Go</th>
+                  <th class="num">p99 (Go vs Best)</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><code>c=1 (p=1)</code></td>
+                  <td class="num">128,113.6 RPS (15.1 MiB)</td>
+                  <td class="num">116,133.4 RPS (4.2 MiB)</td>
+                  <td class="num">121,739.7 RPS (4.1 MiB)</td>
+                  <td class="num">0.96&times;</td>
+                  <td class="num">20 &mu;s vs 27 &mu;s</td>
+                </tr>
+                <tr>
+                  <td><code>c=16 (p=1)</code></td>
+                  <td class="num">126,779.8 RPS (15.9 MiB)</td>
+                  <td class="num"><strong>522,832.0 RPS</strong> (5.5 MiB)</td>
+                  <td class="num">424,961.2 RPS (5.6 MiB)</td>
+                  <td class="num"><span class="badge-zero">4.12&times;</span></td>
+                  <td class="num">3,324 &mu;s vs <strong>138 &mu;s</strong></td>
+                </tr>
+                <tr>
+                  <td><code>c=128 (p=1)</code></td>
+                  <td class="num">130,237.2 RPS (18.9 MiB)</td>
+                  <td class="num">584,830.5 RPS (10.7 MiB)</td>
+                  <td class="num"><strong>600,482.1 RPS</strong> (10.7 MiB)</td>
+                  <td class="num"><span class="badge-zero">4.61&times;</span></td>
+                  <td class="num">8,990 &mu;s vs <strong>782 &mu;s</strong></td>
+                </tr>
+                <tr>
+                  <td><code>c=512 (p=1)</code></td>
+                  <td class="num">410,712.3 RPS (36.0 MiB)</td>
+                  <td class="num">577,465.3 RPS (27.9 MiB)</td>
+                  <td class="num"><strong>634,460.8 RPS</strong> (27.8 MiB)</td>
+                  <td class="num"><span class="badge-zero">1.54&times;</span></td>
+                  <td class="num">10,040 &mu;s vs <strong>2,493 &mu;s</strong></td>
+                </tr>
+                <tr>
+                  <td><code>c=1024 (p=1)</code></td>
+                  <td class="num">492,521.1 RPS (56.1 MiB)</td>
+                  <td class="num"><strong>621,567.9 RPS</strong> (50.7 MiB)</td>
+                  <td class="num">581,208.0 RPS (50.4 MiB)</td>
+                  <td class="num"><span class="badge-zero">1.26&times;</span></td>
+                  <td class="num">17,240 &mu;s vs <strong>4,548 &mu;s</strong></td>
+                </tr>
+                <tr>
+                  <td><code>t=4, c=64, p=16</code></td>
+                  <td class="num">129,879.0 RPS (17.9 MiB)</td>
+                  <td class="num"><strong>3,283,235.8 RPS</strong> (8.3 MiB)</td>
+                  <td class="num">3,266,644.1 RPS (8.3 MiB)</td>
+                  <td class="num"><span class="badge-zero">25.28&times;</span></td>
+                  <td class="num">41,940 &mu;s vs <strong>1,259 &mu;s</strong></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p class="bench-footnote">
+            OrbStack ARM64 Linux (Linux 7.2.12, 12 vCPU, 15.7 GiB RAM, <code>golang:1.26.3-bookworm</code>, <code>nofile=65536</code>, <code>somaxconn=4096</code>). Both Lin and Go use Linux edge-triggered <code>epoll</code> (no <code>io_uring</code>); 0 errors / 0 reconnects across all 24 cells. Linux ELF binary: <code>2.4 MiB</code> (<code>smart-http</code>) vs <code>7.5 MiB</code> (Go 1.26.3).
+          </p>
+        </div>
+
+        <div data-bench-panel="macos" hidden>
+          <div class="table-wrap">
+            <table class="bench-table">
+              <thead>
+                <tr>
+                  <th>Concurrency (GET /ping)</th>
+                  <th class="num">Go 1.27.5 net/http</th>
+                  <th class="num">smart-http Default</th>
+                  <th class="num">smart-http 256MB Cap</th>
+                  <th class="num">Best / Go</th>
+                  <th class="num">p99 (Go vs Best)</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><code>c=1 (p=1)</code></td>
+                  <td class="num">41,841.9 RPS (17.5 MiB)</td>
+                  <td class="num"><strong>54,079.7 RPS</strong> (4.8 MiB)</td>
+                  <td class="num">36,618.7 RPS (4.6 MiB)</td>
+                  <td class="num"><span class="badge-zero">1.29&times;</span></td>
+                  <td class="num">59 &mu;s vs <strong>39 &mu;s</strong></td>
+                </tr>
+                <tr>
+                  <td><code>c=16 (p=1)</code></td>
+                  <td class="num">151,853.6 RPS (20.6 MiB)</td>
+                  <td class="num"><strong>182,765.8 RPS</strong> (6.4 MiB)</td>
+                  <td class="num">177,573.2 RPS (6.7 MiB)</td>
+                  <td class="num"><span class="badge-zero">1.20&times;</span></td>
+                  <td class="num">240 &mu;s vs <strong>157 &mu;s</strong></td>
+                </tr>
+                <tr>
+                  <td><code>c=128 (p=1)</code></td>
+                  <td class="num">153,320.6 RPS (23.7 MiB)</td>
+                  <td class="num">164,952.4 RPS (11.7 MiB)</td>
+                  <td class="num"><strong>190,592.4 RPS</strong> (11.4 MiB)</td>
+                  <td class="num"><span class="badge-zero">1.24&times;</span></td>
+                  <td class="num">1,590 &mu;s vs <strong>913 &mu;s</strong></td>
+                </tr>
+                <tr>
+                  <td><code>c=512 (p=1)</code></td>
+                  <td class="num">179,523.0 RPS (34.0 MiB)</td>
+                  <td class="num"><strong>193,339.5 RPS</strong> (27.2 MiB)</td>
+                  <td class="num">189,494.9 RPS (27.4 MiB)</td>
+                  <td class="num"><span class="badge-zero">1.08&times;</span></td>
+                  <td class="num">4,018 &mu;s vs <strong>3,223 &mu;s</strong></td>
+                </tr>
+                <tr>
+                  <td><code>c=1024 (p=1)</code></td>
+                  <td class="num">176,804.2 RPS (49.1 MiB)</td>
+                  <td class="num"><strong>187,688.6 RPS</strong> (48.4 MiB)</td>
+                  <td class="num">178,342.3 RPS (48.2 MiB)</td>
+                  <td class="num"><span class="badge-zero">1.06&times;</span></td>
+                  <td class="num">7,442 &mu;s vs <strong>6,367 &mu;s</strong></td>
+                </tr>
+                <tr>
+                  <td><code>t=4, c=64, p=16</code></td>
+                  <td class="num">405,114.6 RPS (21.3 MiB)</td>
+                  <td class="num"><strong>2,457,873.6 RPS</strong> (9.1 MiB)</td>
+                  <td class="num">2,408,520.1 RPS (9.2 MiB)</td>
+                  <td class="num"><span class="badge-zero">6.07&times;</span></td>
+                  <td class="num">3,245 &mu;s vs <strong>1,023 &mu;s</strong></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p class="bench-footnote">
+            Apple M6 (12 cores, 32 GiB, macOS arm64), <code>Lin 0.22.0-rc.1 --opt speed</code> vs Go <code>1.27.5</code>, 2s paced-connect warmup + 5s timed, 0 errors / 0 reconnects. Default plaintext binary: <code>6.0 MiB</code> vs Go <code>7.9 MiB</code>.
+          </p>
+        </div>
+
+        <div data-bench-panel="micro" hidden>
+          <div class="table-wrap">
+            <table class="bench-table">
+              <thead>
+                <tr>
+                  <th>Sans-IO Micro-Benchmark (smart-http 0.2.5)</th>
+                  <th class="num">Median</th>
+                  <th class="num">Throughput</th>
+                  <th class="num">B/op</th>
+                  <th class="num">allocs/op</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><code>BenchParseRequestHead</code></td>
+                  <td class="num"><strong>1.2 &mu;s</strong></td>
+                  <td class="num">127.4 MB/s</td>
+                  <td class="num"><span class="badge-zero">0 B</span></td>
+                  <td class="num"><span class="badge-zero">0</span></td>
+                </tr>
+                <tr>
+                  <td><code>BenchRadixRouterStaticLookup</code></td>
+                  <td class="num"><strong>104.9 ns</strong></td>
+                  <td class="num">&mdash;</td>
+                  <td class="num"><span class="badge-zero">0 B</span></td>
+                  <td class="num"><span class="badge-zero">0</span></td>
+                </tr>
+                <tr>
+                  <td><code>BenchRadixRouterParamLookup</code></td>
+                  <td class="num">633.0 ns</td>
+                  <td class="num">&mdash;</td>
+                  <td class="num">30 B</td>
+                  <td class="num">2</td>
+                </tr>
+                <tr>
+                  <td><code>BenchRequestCtxResetAndZeroize</code></td>
+                  <td class="num"><strong>401.6 ns</strong></td>
+                  <td class="num">&mdash;</td>
+                  <td class="num"><span class="badge-zero">0 B</span></td>
+                  <td class="num"><span class="badge-zero">0</span></td>
+                </tr>
+                <tr>
+                  <td><code>BenchPipelined16CoalescedBatch</code></td>
+                  <td class="num"><strong>21.8 &mu;s</strong></td>
+                  <td class="num">21.7 MB/s</td>
+                  <td class="num"><span class="badge-zero">0 B</span></td>
+                  <td class="num"><span class="badge-zero">0</span></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p class="bench-footnote">
+            Measured on <code>smart-http 0.2.5</code> with <code>lin bench 0.22.0</code> (<code>aarch64-macos</code>, <code>--opt speed --samples 3 --time 100ms</code>). Timed 63.113 s stress test (<code>8</code> keep-alive workers + <code>1</code> fault-injection worker): <code>2,515,814</code> requests (<code>39,862 req/s</code>, <code>p50 79 &mu;s</code>, <code>p95 247 &mu;s</code>, <code>p99 3,120 &mu;s</code>), <code>513/513</code> faults cleanly rejected, <code>2,515,978</code> <code>RequestCtx</code> reuses, <code>67.17 MiB</code> volatile-zeroized, <code>19.78 MiB</code> peak RSS, <code>0</code> active connections after <code>Shutdown()</code>.
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <!-- HONEST SCOPE & RESOURCES -->
+    <section class="section" aria-labelledby="resourcesTitle">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="eyebrow">Deep Dives &amp; AI Discovery</span>
+            <h2 id="resourcesTitle">Guides, Honest Comparison &amp; Scope Boundaries</h2>
+          </div>
+        </div>
+
+        <div class="scope-grid" style="margin-bottom: 24px;">
+          <div class="scope-card">
+            <h3><svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg> What smart-http 0.2.5 Owns</h3>
+            <ul class="scope-list">
+              <li><strong>HTTP/1.0 &amp; HTTP/1.1 Server Engine</strong>: Strict RFC 9112 parsing, keep-alive, coalesced pipelining, streaming bodies, and graceful drain on <code>Shutdown()</code>.</li>
+              <li><strong>Zero Rewritten Transport Framing</strong>: Delegates TCP/epoll/kqueue to <code>smart-socket</code>, TLS 1.3/mTLS to <code>tls</code>, and GM/T 0024 SM2 dual-cert HTTPS to <code>tlcp</code>.</li>
+              <li><strong>Framework Building Blocks</strong>: <code>RadixRouter</code>, <code>HttpHandler</code>, <code>HttpServerAdapter</code>, <code>SwitchableProtocol</code> WebSocket upgrades, and raw <code>Session.Hijack()</code>.</li>
+            </ul>
+          </div>
+          <div class="scope-card">
+            <h3><svg class="icon" aria-hidden="true"><use href="#i-layers"></use></svg> Explicit Non-Goals &amp; Boundaries</h3>
+            <ul class="scope-list">
+              <li><strong>No HTTP/2 or HTTP/3 Multiplexing Inside smart-http</strong>: Use <code>quic</code> (HTTP/3) and <code>edge</code> for multi-protocol edge termination with <code>Alt-Svc</code>.</li>
+              <li><strong>No Built-In Web Framework Bloat</strong>: Sessions, ORM, templates, and OpenAPI live in upper-layer <code>arbor</code> and <code>web-kit</code>.</li>
+              <li><strong>No External C/OpenSSL FFI</strong>: Pure-Lin stack with opt-in crypto features (<code>default = []</code>).</li>
+            </ul>
+          </div>
+        </div>
+
+        <div class="resources-grid">
+          <article class="resource-card">
+            <h3>vs hyper, fasthttp &amp; Undertow</h3>
+            <p>Architecture comparison covering memory/allocation discipline, RFC 9112 smuggling defense, binary footprint, GM/T 0024 TLCP support, and honest tradeoffs.</p>
+            <a class="text-link" href="vs/hyper-fasthttp-undertow/">Read comparison &rarr;</a>
+          </article>
+          <article class="resource-card">
+            <h3>Keep-Alive &amp; Smuggling Defense Guide</h3>
+            <p>Production playbook for tuning <code>HttpLimits</code>, streaming uploads, volatile <code>RequestCtx</code> hygiene, TLS 1.3/mTLS &amp; TLCP, and WebSocket upgrades.</p>
+            <a class="text-link" href="guides/keepalive-and-smuggling-defense/">Read tuning guide &rarr;</a>
+          </article>
+          <article class="resource-card">
+            <h3>Machine-Readable llms.txt</h3>
+            <p>Complete API surface, verified micro-benchmark &amp; stress metrics, default limits, and Lin syntax anti-hallucination rules for coding agents.</p>
+            <a class="text-link" href="llms.txt">Open llms.txt &rarr;</a>
+          </article>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <img src="assets/logo.svg" width="28" height="28" alt="">
+        <div>
+          <strong>smart-http v0.2.5</strong>
+          <span>Pure-Lin HTTP/1.1 Server &middot; Lin Programming Language &middot; Apache-2.0</span>
+        </div>
+      </div>
+      <nav class="footer-links" aria-label="Lin Ecosystem">
+        <a href="https://lin-community.github.io/grove/">Grove</a>
+        <a href="https://lin-community.github.io/arbor/">Arbor</a>
+        <a href="https://lin-community.github.io/acorn/">Acorn</a>
+        <a href="https://github.com/lin-community/smart-socket">smart-socket</a>
+        <a href="https://github.com/lin-community/tls">tls</a>
+        <a href="https://github.com/linlang-dev/lin">linlang-dev/lin</a>
+        <a href="zh/">中文</a>
+        <a href="llms.txt">llms.txt</a>
+      </nav>
+    </div>
+  </footer>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script src="index.js" defer></script>
+</body>
+</html>
